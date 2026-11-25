@@ -48,6 +48,9 @@ MPI-parallel: all reductions go through the caller-supplied ``pnp``.
 import logging
 
 import numpy as np
+from array_api_compat import array_namespace
+from array_api_compat import device as array_device
+
 
 from ..Tools import Reduction
 from ._lbfgs_helpers import _armijo, _kkt_residual, _twoloop_direction
@@ -136,9 +139,13 @@ def l_bfgs_bounded(
             raise RuntimeError("Please specify either `comm` or `pnp`, not both.")
         pnp = Reduction(comm)
     elif pnp is None:
-        pnp = np
+        pnp = Reduction()
 
-    original_shape = np.asarray(x0).shape
+    if not hasattr(x0, "shape"):
+        x0 = np.asarray(x0)
+    xp = array_namespace(x0)
+    dev = array_device(x0)
+    original_shape = tuple(x0.shape)
 
     # Work internally on the flattened (1D) iterate so that the iterate, the
     # gradient and the L-BFGS (s, y) history all share a single shape; the
@@ -147,19 +154,19 @@ def l_bfgs_bounded(
     # result is reshaped back to it. ``x``, the gradient, the bounds and the
     # zero mask are all handled per-rank; flattening is purely local.
     def _flat(a):
-        return a if (a is None or np.isscalar(a)) else np.asarray(a).ravel()
+        if a is None or np.isscalar(a):
+            return a
+        return xp.reshape(xp.asarray(a, device=dev), (-1,))
 
     bounds_lo = _flat(bounds_lo)
     bounds_hi = _flat(bounds_hi)
-    zero_mask = (
-        None if zero_mask is None else np.asarray(zero_mask).ravel().astype(bool)
-    )
+    zero_mask = None if zero_mask is None else xp.astype(_flat(zero_mask), xp.bool)
 
     if jac is True or jac is None:
 
         def fun_grad(x):
             phi, g = fun(x.reshape(original_shape), *args)
-            return phi, np.asarray(g).ravel()
+            return phi, _flat(g)
 
     elif jac is False:
         raise NotImplementedError("Numerical evaluation of gradient not implemented")
@@ -167,32 +174,32 @@ def l_bfgs_bounded(
 
         def fun_grad(x):
             xr = x.reshape(original_shape)
-            return fun(xr, *args), np.asarray(jac(xr, *args)).ravel()
+            return fun(xr, *args), _flat(jac(xr, *args))
 
     def project(y):
         if bounds_lo is None and bounds_hi is None:
-            z = np.asarray(y, dtype=float)
+            z = y
         else:
-            z = np.clip(y, bounds_lo, bounds_hi)
+            z = xp.clip(y, bounds_lo, bounds_hi)
         if zero_mask is not None:
-            z = np.where(zero_mask, 0.0, z)
+            z = xp.where(zero_mask, 0.0, z)
         return z
 
     def _finish(success, x, phi, grad, nit, residual, message):
         # Return the iterate and gradient in the caller's original shape.
         return _result(
-            success, np.asarray(x).reshape(original_shape), phi,
-            np.asarray(grad).reshape(original_shape), nit, residual, message,
+            success, xp.reshape(x, original_shape), phi,
+            xp.reshape(grad, original_shape), nit, residual, message,
         )
 
     # --- Feasible starting iterate --------------------------------------
-    x = project(np.asarray(x0, dtype=float).ravel())
+    x = project(_flat(xp.asarray(x0, dtype=xp.float64)))
     phi, grad = fun_grad(x)
 
     r_free = _kkt_residual(
         grad, x, lo=bounds_lo, hi=bounds_hi, zero_mask=zero_mask
     )
-    r_norm = pnp.max(np.abs(r_free))
+    r_norm = pnp.max(xp.abs(r_free))
 
     # L-BFGS and the Armijo test operate on the KKT-masked gradient `r_free`,
     # not on the raw gradient. Box-active nodes with the "right sign" gradient
@@ -216,7 +223,7 @@ def l_bfgs_bounded(
         # L-BFGS search direction from the KKT-masked gradient (all 1D).
         d = _twoloop_direction(r_free, s_hist, y_hist, rho_hist, pnp)
         if zero_mask is not None:
-            d = np.where(zero_mask, 0.0, d)
+            d = xp.where(zero_mask, 0.0, d)
 
         gd = pnp.sum(r_free * d)
         if gd >= 0.0:
@@ -255,7 +262,7 @@ def l_bfgs_bounded(
         x_new, phi_new, grad_new, alpha = step
 
         r_free_new = _kkt_residual(
-            np.asarray(grad_new), x_new,
+            grad_new, x_new,
             lo=bounds_lo, hi=bounds_hi, zero_mask=zero_mask,
         )
 
@@ -277,7 +284,7 @@ def l_bfgs_bounded(
                 rho_hist.pop()
 
         if xtol > 0:
-            if pnp.max(np.abs(x_new - x)) < xtol:
+            if pnp.max(xp.abs(x_new - x)) < xtol:
                 return _finish(
                     True,
                     x,
@@ -301,7 +308,7 @@ def l_bfgs_bounded(
                 )
 
         x, phi, grad, r_free = x_new, phi_new, grad_new, r_free_new
-        r_norm = pnp.max(np.abs(r_free))
+        r_norm = pnp.max(xp.abs(r_free))
 
         if disp and (comm is None or pnp is np or comm.rank == 0):
             print(f"{iteration:<5d} {phi:<14.6e} {r_norm:<14.4e} {alpha:<8.2e}")

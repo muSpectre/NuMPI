@@ -49,6 +49,9 @@ MPI-parallel: all reductions go through the caller-supplied ``pnp``.
 import logging
 
 import numpy as np
+from array_api_compat import array_namespace
+from array_api_compat import device as array_device
+
 
 from ..Tools import Reduction
 from ..Tools.Reduction import same_reduction_group
@@ -65,13 +68,14 @@ def _free_mask(x, lo, hi, zero_mask=None, tol_box=1e-12):
     taken over this mask (the active-bound indices contribute their own
     multipliers to the KKT system and should not be lumped in).
     """
-    free = np.ones_like(x, dtype=bool)
+    xp = array_namespace(x)
+    free = xp.ones(x.shape, dtype=xp.bool, device=array_device(x))
     if zero_mask is not None:
         free &= ~zero_mask
     if lo is not None:
-        free &= x > np.asarray(lo) + tol_box
+        free &= x > lo + tol_box
     if hi is not None:
-        free &= x < np.asarray(hi) - tol_box
+        free &= x < hi - tol_box
     return free
 
 
@@ -81,19 +85,12 @@ def _tangent_gradient(grad, x, linear_constraint, lo, hi, zero_mask):
     *restricted to the free indices*. Returns ``(Gp, lam)`` where Gp is the
     tangent gradient (zeroed at contact nodes) and lam is the multiplier.
     """
-    g_flat = np.asarray(grad).ravel()
-    x_flat = np.asarray(x).ravel()
-    mask = _free_mask(
-        x_flat,
-        lo,
-        hi,
-        zero_mask=(None if zero_mask is None else np.asarray(zero_mask).ravel()),
-    )
-    lam = linear_constraint.multiplier(g_flat, mask=mask)
-    Gp = g_flat - lam * linear_constraint.a
+    mask = _free_mask(x, lo, hi, zero_mask=zero_mask)
+    lam = linear_constraint.multiplier(grad, mask=mask)
+    Gp = grad - lam * linear_constraint.a
     if zero_mask is not None:
-        Gp = np.where(np.asarray(zero_mask).ravel(), 0.0, Gp)
-    return Gp.reshape(np.asarray(grad).shape), lam
+        Gp = array_namespace(Gp).where(zero_mask, 0.0, Gp)
+    return Gp, lam
 
 
 def l_bfgs_projected(
@@ -183,7 +180,7 @@ def l_bfgs_projected(
             raise RuntimeError("Please specify either `comm` or `pnp`, not both.")
         pnp = Reduction(comm)
     elif pnp is None:
-        pnp = np
+        pnp = Reduction()
 
     if linear_constraint is None:
         raise ValueError("l_bfgs_projected requires a LinearConstraint.")
@@ -202,7 +199,11 @@ def l_bfgs_projected(
             "the achieved global value is target * nprocs."
         )
 
-    original_shape = np.asarray(x0).shape
+    if not hasattr(x0, "shape"):
+        x0 = np.asarray(x0)
+    xp = array_namespace(x0)
+    dev = array_device(x0)
+    original_shape = tuple(x0.shape)
 
     # Work internally on the flattened (1D) iterate so the iterate, the gradient
     # and the L-BFGS (s, y) history all share one shape; the two-loop recursion
@@ -211,19 +212,19 @@ def l_bfgs_projected(
     # ``fun``/``jac`` and ``callback`` still see the original n-D shape, and the
     # result is reshaped back to it.
     def _flat(a):
-        return a if (a is None or np.isscalar(a)) else np.asarray(a).ravel()
+        if a is None or np.isscalar(a):
+            return a
+        return xp.reshape(xp.asarray(a, device=dev), (-1,))
 
     bounds_lo = _flat(bounds_lo)
     bounds_hi = _flat(bounds_hi)
-    zero_mask = (
-        None if zero_mask is None else np.asarray(zero_mask).ravel().astype(bool)
-    )
+    zero_mask = None if zero_mask is None else xp.astype(_flat(zero_mask), xp.bool)
 
     if jac is True or jac is None:
 
         def fun_grad(x):
             phi, g = fun(x.reshape(original_shape), *args)
-            return phi, np.asarray(g).ravel()
+            return phi, _flat(g)
 
     elif jac is False:
         raise NotImplementedError("Numerical evaluation of gradient not implemented")
@@ -231,7 +232,7 @@ def l_bfgs_projected(
 
         def fun_grad(x):
             xr = x.reshape(original_shape)
-            return fun(xr, *args), np.asarray(jac(xr, *args)).ravel()
+            return fun(xr, *args), _flat(jac(xr, *args))
 
     def project(y):
         return linear_constraint.project(
@@ -241,19 +242,19 @@ def l_bfgs_projected(
     def _finish(success, x, phi, grad, lam, nit, residual, message):
         # Return the iterate and gradient in the caller's original shape.
         return _result(
-            success, np.asarray(x).reshape(original_shape), phi,
-            np.asarray(grad).reshape(original_shape), lam, nit, residual, message,
+            success, xp.reshape(x, original_shape), phi,
+            xp.reshape(grad, original_shape), lam, nit, residual, message,
         )
 
     # --- Feasible starting iterate and initial tangent gradient ----------
-    x = project(np.asarray(x0, dtype=float).ravel())
+    x = project(_flat(xp.asarray(x0, dtype=xp.float64)))
     phi, grad = fun_grad(x)
     Gp, lam = _tangent_gradient(
         grad, x, linear_constraint, bounds_lo, bounds_hi, zero_mask
     )
 
     r_free = _kkt_residual(Gp, x, lo=bounds_lo, hi=bounds_hi, zero_mask=zero_mask)
-    r_norm = pnp.max(np.abs(r_free))
+    r_norm = pnp.max(xp.abs(r_free))
 
     # L-BFGS and the Armijo test operate on the KKT-masked gradient `r_free`,
     # not on the raw tangent gradient `Gp`. Box-active nodes with the "right
@@ -286,7 +287,7 @@ def l_bfgs_projected(
         mu = pnp.sum(linear_constraint.a * d) / linear_constraint.aTa
         d = d - mu * linear_constraint.a
         if zero_mask is not None:
-            d = np.where(zero_mask, 0.0, d)
+            d = xp.where(zero_mask, 0.0, d)
 
         gd = pnp.sum(r_free * d)
         if gd >= 0.0:
@@ -369,7 +370,7 @@ def l_bfgs_projected(
                 rho_hist.pop()
 
         if xtol > 0:
-            if pnp.max(np.abs(x_new - x)) < xtol:
+            if pnp.max(xp.abs(x_new - x)) < xtol:
                 return _finish(
                     True,
                     x,
@@ -402,7 +403,7 @@ def l_bfgs_projected(
             lam_new,
             r_free_new,
         )
-        r_norm = pnp.max(np.abs(r_free))
+        r_norm = pnp.max(xp.abs(r_free))
 
         if disp and (comm is None or pnp is np or comm.rank == 0):
             print(

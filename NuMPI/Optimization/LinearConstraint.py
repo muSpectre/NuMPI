@@ -41,6 +41,9 @@ communication code of its own.
 """
 
 import numpy as np
+from array_api_compat import array_namespace
+from ..Tools import Reduction
+
 
 
 class LinearConstraint:
@@ -80,9 +83,12 @@ class LinearConstraint:
 
     def __init__(self, a, target, pnp=None):
         if pnp is None:
-            pnp = np
+            pnp = Reduction()          # np.sum on CuPy would return a device array
         self.pnp = pnp
-        self.a = np.ascontiguousarray(np.asarray(a).ravel(), dtype=float)
+        if not hasattr(a, "shape"):
+            a = np.asarray(a)
+        xp = array_namespace(a)
+        self.a = xp.reshape(xp.asarray(a, dtype=xp.float64, copy=True), (-1,))
         self.target = float(target)
         self.aTa = float(pnp.sum(self.a * self.a))
         if self.aTa <= 0.0:
@@ -121,15 +127,16 @@ class LinearConstraint:
         -------
         float
         """
-        g = np.asarray(grad).ravel()
+        xp = array_namespace(grad, self.a)
+        g = xp.reshape(grad, (-1,))
         if mask is None:
             num = float(self.pnp.sum(self.a * g))
             return num / self.aTa
-        m = np.asarray(mask).ravel().astype(bool)
-        den = float(self.pnp.sum(np.where(m, self.a * self.a, 0.0)))
+        m = xp.astype(xp.reshape(mask, (-1,)), xp.bool)
+        den = float(self.pnp.sum(xp.where(m, self.a * self.a, 0.0)))
         if den == 0.0:
             return 0.0
-        num = float(self.pnp.sum(np.where(m, self.a * g, 0.0)))
+        num = float(self.pnp.sum(xp.where(m, self.a * g, 0.0)))
         return num / den
 
     def tangent(self, grad, mask=None):
@@ -141,8 +148,8 @@ class LinearConstraint:
         (or the unrestricted form when ``mask is None``).
         """
         mu = self.multiplier(grad, mask=mask)
-        g = np.asarray(grad)
-        return g - mu * self.a.reshape(g.shape)
+        xp = array_namespace(grad, self.a)
+        return grad - mu * xp.reshape(self.a, grad.shape)
 
     # ------------------------------------------------------------------
     # Feasibility projection.
@@ -187,25 +194,25 @@ class LinearConstraint:
         ndarray
             Projected point, reshaped to the original shape of ``y``.
         """
-        y_arr = np.asarray(y)
-        y_flat = y_arr.ravel()
+        xp = array_namespace(y, self.a)
+        y_flat = xp.reshape(y, (-1,))
         a = self.a
         pnp = self.pnp
         target = self.target
 
-        lo_arr = np.broadcast_to(np.asarray(-np.inf if lo is None else lo,
-                                            dtype=float),
-                                 y_flat.shape)
-        hi_arr = np.broadcast_to(np.asarray(np.inf if hi is None else hi,
-                                            dtype=float),
-                                 y_flat.shape)
+        def _bound(b, default):
+            if b is None:
+                return default
+            return b if np.isscalar(b) else xp.reshape(b, (-1,))
+        lo_arr = _bound(lo, -np.inf)
+        hi_arr = _bound(hi, np.inf)
         if zero_mask is not None:
-            zero_mask = np.asarray(zero_mask).ravel().astype(bool)
+            zero_mask = xp.astype(xp.reshape(zero_mask, (-1,)), xp.bool)
 
         def Phi(mu):
-            u = np.clip(y_flat - mu * a, lo_arr, hi_arr)
+            u = xp.clip(y_flat - mu * a, lo_arr, hi_arr)
             if zero_mask is not None:
-                u = np.where(zero_mask, 0.0, u)
+                u = xp.where(zero_mask, 0.0, u)
             return float(pnp.sum(a * u)) - target
 
         # Bracket: Phi(-infty) >= 0, Phi(+infty) <= 0 (a >= 0 makes Phi non-
@@ -247,7 +254,7 @@ class LinearConstraint:
                 mu_hi = mu_mid
             mu = 0.5 * (mu_lo + mu_hi)
 
-        x = np.clip(y_flat - mu * a, lo_arr, hi_arr)
+        x = xp.clip(y_flat - mu * a, lo_arr, hi_arr)
         if zero_mask is not None:
-            x = np.where(zero_mask, 0.0, x)
-        return x.reshape(y_arr.shape)
+            x = xp.where(zero_mask, 0.0, x)
+        return xp.reshape(x, y.shape)

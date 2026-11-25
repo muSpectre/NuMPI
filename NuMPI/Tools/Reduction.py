@@ -26,7 +26,7 @@
 import math
 
 import numpy as np
-from array_api_compat import array_namespace, is_array_api_obj, is_numpy_array
+from array_api_compat import array_namespace, is_array_api_obj, is_numpy_array, is_cupy_array, device
 
 from .. import MPI
 
@@ -99,31 +99,56 @@ def _is_numpy_input(a):
     through ``__array_function__`` and then reach MPI as device buffers."""
     return is_numpy_array(a) or not is_array_api_obj(a)
 
+def _reduced_axes(ndim, axis):
+    """The axes that `axis` (None, an int or a tuple, possibly negative)
+    reduces, as a tuple of non-negative ints."""
+    if axis is None:
+        return tuple(range(ndim))
+    return tuple(a % ndim
+                 for a in (axis if isinstance(axis, tuple) else (axis,)))
 
-def _local_scalar(npop, arr):
+
+def _local_scalar(npop, arr, *args, **kwargs):
     """The full local reduction `npop` (np.sum, np.max or np.min) of an array
     of another namespace (cupy, ...), computed in that namespace and brought
     to the host as the one number it is."""
     xp = array_namespace(arr)
-    ops = {np.sum: xp.sum, np.max: xp.max, np.min: xp.min}
+    ops = {np.sum: xp.sum, np.max: xp.max, np.min: xp.min, np.any: xp.any, np.all : xp.all}
     if npop not in ops:
         raise NotImplementedError(
             f"{getattr(npop, '__name__', npop)} of non-NumPy arrays")
-    if npop is not np.sum and math.prod(arr.shape) == 0:
-        # An empty local array contributes the identity of max/min, as the
-        # dtype extremes passed as ``initial`` on the NumPy path
+    # NumPy accepts `axis` as a positional argument; the array API accepts it
+    # only as a keyword
+    if args:
+        if len(args) > 1 or "axis" in kwargs:
+            raise NotImplementedError(
+                "reductions of non-NumPy arrays take only `axis` positionally")
+        kwargs["axis"] = args[0]
+    allowed = {"axis", "keepdims"} | ({"dtype"} if npop is np.sum else set())
+    if set(kwargs) - allowed:
+        raise NotImplementedError(
+            f"reductions of non-NumPy arrays do not support "
+            f"{sorted(set(kwargs) - allowed)}")
+
+    axis = kwargs.get("axis")
+    keepdims = kwargs.get("keepdims", False)
+    axes = _reduced_axes(arr.ndim, axis)
+    if npop in (np.max, np.min) and any(arr.shape[a] == 0 for a in axes):
+        # Reducing over an empty axis contributes the identity of max/min,
+        # which is what the dtype extremes passed as `initial` give on the
+        # NumPy path
         info = (xp.finfo(arr.dtype)
                 if xp.isdtype(arr.dtype, "real floating")
                 else xp.iinfo(arr.dtype))
-        return info.min if npop is np.max else info.max
-    local = ops[npop](arr)
-    if xp.isdtype(local.dtype, "bool"):
-        return bool(local)
-    if xp.isdtype(local.dtype, "integral"):
-        return int(local)
-    if xp.isdtype(local.dtype, "complex floating"):
-        return complex(local)
-    return float(local)
+        identity = info.min if npop is np.max else info.max
+        if keepdims:
+            shape = tuple(1 if i in axes else n
+                          for i, n in enumerate(arr.shape))
+        else:
+            shape = tuple(n for i, n in enumerate(arr.shape) if i not in axes)
+        return xp.full(shape, identity, dtype=arr.dtype, device=device(arr))
+
+    return ops[npop](arr, **kwargs)
 
 
 def _protocol_allreduce(comm, local, op):
@@ -147,6 +172,23 @@ def _protocol_allreduce(comm, local, op):
     result = np.asarray(comm.allreduce(flat, op))
     return result.astype(dtype, copy=False).reshape(local.shape)
 
+def _to_numpy(x):
+    """A device array copied to the host."""
+    return x.get() if is_cupy_array(x) else np.asarray(x)
+
+
+def _host_compat(result):
+    """What a reduction of a non-NumPy array returned before results could
+    stay on the device: a NumPy array of the widest type of its kind (the
+    reduction used to pass through a Python bool/int/complex/float)."""
+    kind = result.dtype.kind
+    if kind in "iu":
+        return result.astype(np.int64)
+    if kind == "c":
+        return result.astype(np.complex128)
+    if kind == "f":
+        return result.astype(np.float64)
+    return result
 
 class Reduction:
     """
@@ -196,7 +238,7 @@ class Reduction:
     >>> global_sum = pnp.sum(local_arr)   # sum across all processes
     """
 
-    def __init__(self, comm=None):
+    def __init__(self, comm=None, return_device=False, device_aware=False):
         """
         Initialize a Reduction instance.
 
@@ -206,11 +248,21 @@ class Reduction:
             MPI communicator for collective operations. If None, defaults to
             MPI.COMM_SELF which performs no inter-process communication,
             enabling the same code to run in serial mode.
+        return_device: optional
+            Only relevant when using non-Numpy arrays. When true, 
+            results stay on the device (GPU). When False, 
+            results are copied to host (CPU) via _host_compat
+        device_aware: optional
+            True: MPI is CUDA-aware; device buffers are passed to Allreduce without copying them to the host. Only for CuPy and mpi4py communicators.
+            
         """
         if comm is None:
             self.comm = MPI.COMM_SELF
         else:
             self.comm = comm
+        self.return_device = return_device
+        self.device_aware = device_aware
+        self._serial = comm_size(self.comm) == 1
 
     def _op(self, npop, npargs, mpiop, *args, **kwargs):
         """
@@ -241,11 +293,46 @@ class Reduction:
             Result of the global reduction operation, available on all processes.
         """
         local_result = npop(*npargs, *args, **kwargs)
+        return self._allreduce(local_result, mpiop)
+    
+    def _allreduce(self, local, mpiop):
+        """Combine the local results of all ranks."""
+        if _is_numpy_input(local):
+            return self._allreduce_host(local, mpiop)
+        if self._serial:
+            result = local                                   # nothing to combine
+        elif self.device_aware and _is_mpi4py_like(self.comm):
+            result = self._allreduce_device(local, mpiop)
+        else:
+            host = self._allreduce_host(_to_numpy(local), mpiop)
+            if not self.return_device:
+                return _host_compat(host)                    # skip copying back
+            result = array_namespace(local).asarray(host, device=device(local))
+        return result if self.return_device else _host_compat(_to_numpy(result))
+
+    def _allreduce_host(self, local, mpiop):
+        """Former _op body: an Allreduce of host buffers via NumPy."""
         if not _is_mpi4py_like(self.comm):
-            return _protocol_allreduce(self.comm, local_result, mpiop)
-        result = np.zeros_like(local_result)
-        mpitype = MPI._typedict[local_result.dtype.char]
-        self.comm.Allreduce([local_result, mpitype], [result, mpitype],
+            return _protocol_allreduce(self.comm, local, mpiop)
+        result = np.zeros_like(local)
+        mpitype = MPI._typedict[local.dtype.char]
+        self.comm.Allreduce([local, mpitype], [result, mpitype],
+                            op=getattr(MPI, mpiop.upper()))
+        return result
+
+    def _allreduce_device(self, local, mpiop):
+        """An Allreduce of device buffers through CUDA-aware MPI."""
+        if not is_cupy_array(local):
+            raise NotImplementedError(
+                "device-aware reductions are implemented for CuPy only")
+        import cupy
+        local = cupy.ascontiguousarray(local)
+        result = cupy.empty_like(local)
+        # MPI does not know CuPy's streams: the kernel writing `local` must
+        # have finished before MPI reads it
+        cupy.cuda.get_current_stream().synchronize()
+        mpitype = MPI._typedict[local.dtype.char]
+        self.comm.Allreduce([local, mpitype], [result, mpitype],
                             op=getattr(MPI, mpiop.upper()))
         return result
 
@@ -287,15 +374,8 @@ class Reduction:
             arr = arr.filled(kwargs['initial'])
             del kwargs['initial']
         if not _is_numpy_input(arr):
-            # An array of another namespace (e.g. cupy on a GPU): reduced
-            # locally where it lives; only the result reaches the host. Only
-            # full reductions are supported -- there is no portable way to
-            # bring a whole array of an arbitrary namespace to the host.
-            if args or kwargs:
-                raise NotImplementedError(
-                    "reductions of non-NumPy arrays support only full "
-                    "reductions, without further arguments")
-            arr = np.asarray(_local_scalar(npop, arr))
+            return self._allreduce(_local_scalar(npop, arr, *args, **kwargs),
+                                   mpiop)
         return self._op(npop, (arr,), mpiop, *args, **kwargs)
 
     def sum(self, arr, *args, **kwargs):
@@ -407,8 +487,10 @@ class Reduction:
         local means.
         """
         if not _is_numpy_input(arr):
-            return self.sum(arr, *args, **kwargs) / self.sum(
-                np.asarray(float(math.prod(arr.shape))))
+            axis = args[0] if args else kwargs.get("axis")
+            count = math.prod(arr.shape[a] for a in _reduced_axes(arr.ndim, axis))
+            return self.sum(arr, *args, **kwargs) / float(
+                self.sum(np.asarray(float(count))))
         return self.sum(arr, *args, **kwargs) / self.sum(np.ones_like(arr), *args, **kwargs)
 
     def dot(self, a, b, *args, **kwargs):
@@ -439,8 +521,13 @@ class Reduction:
         by summing local contributions.
         """
         if not (_is_numpy_input(a) and _is_numpy_input(b)):
-            raise NotImplementedError(
-                "dot of non-NumPy arrays; use sum(a * b)")
+            if args or kwargs:
+                raise NotImplementedError(
+                    "dot of non-NumPy arrays takes no further arguments")
+            xp = array_namespace(a, b)   # raises for mixed NumPy/CuPy input
+            local = (xp.sum(a * b) if a.ndim == 1 and b.ndim == 1
+                     else xp.tensordot(a, b, axes=1)) # same result as np.dot when b has at most 2 dims (LBFGS's grad.T call.) 
+            return self._allreduce(local, "sum")
         return self._op(np.dot, (a, b), "sum", *args, **kwargs)
 
     def any(self, arr, *args, **kwargs):
@@ -505,13 +592,8 @@ class Reduction:
         ``op`` ("max" or "min") and returned as bool."""
         def local(a, *args, **kwargs):
             if not _is_numpy_input(a):
-                if args or kwargs:
-                    raise NotImplementedError(
-                        "reductions of non-NumPy arrays support only full "
-                        "reductions, without further arguments")
                 xp = array_namespace(a)
-                test = xp.any if npop is np.any else xp.all
-                return np.asarray(int(bool(test(a))), dtype=np.int32)
+                return xp.astype(_local_scalar(npop, a, *args, **kwargs), xp.int32)
             return np.asarray(npop(a, *args, **kwargs)).astype(np.int32)
 
         return self._op(local, (arr,), op, *args, **kwargs).astype(bool)
