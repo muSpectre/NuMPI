@@ -173,8 +173,17 @@ def _protocol_allreduce(comm, local, op):
     return result.astype(dtype, copy=False).reshape(local.shape)
 
 def _to_numpy(x):
-    """A device array copied to the host."""
-    return x.get() if is_cupy_array(x) else np.asarray(x)
+    """A device array copied to the host
+
+    CuPy arrays and arrays on non-CPU device of other namespaces (eg
+    array_api_strict's Device("device1")) refuse np.asarray, CuPy
+    copies with .get(), the others through DLPack"""
+    if is_cupy_array(x):
+        return x.get()
+    try:
+        return np.from_dlpack(x)
+    except (TypeError, BufferError, RuntimeError):
+        return np.asarray(x)
 
 
 def _host_compat(result):
