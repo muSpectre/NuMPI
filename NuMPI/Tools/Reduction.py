@@ -183,11 +183,11 @@ def _host_compat(result):
     reduction used to pass through a Python bool/int/complex/float)."""
     kind = result.dtype.kind
     if kind in "iu":
-        return result.astype(np.int64)
+        return result.astype(np.int64) # int()
     if kind == "c":
         return result.astype(np.complex128)
     if kind == "f":
-        return result.astype(np.float64)
+        return result.astype(np.float64) # float()
     return result
 
 class Reduction:
