@@ -38,9 +38,17 @@ quasi-Newton optimisers:
 All reductions go through a ``pnp`` object (``NuMPI.Tools.Reduction`` in MPI
 mode, ``numpy`` in serial) so the utility is MPI-safe without any
 communication code of its own.
+
+The weights may be an array of any array-API namespace (NumPy, CuPy, ...);
+every operation then stays in that namespace and on that device, and only
+reduced scalars reach the host.
 """
 
 import numpy as np
+from array_api_compat import array_namespace, is_numpy_array
+from array_api_compat import device as array_device
+
+from ..Tools import Reduction
 
 
 class LinearConstraint:
@@ -74,15 +82,25 @@ class LinearConstraint:
         Reduction wrapper exposing ``sum``. Use ``NuMPI.Tools.Reduction(comm)``
         for MPI parallel runs so that ``<a, a>``, ``<a, grad>`` and the bisection's
         ``Phi(mu)`` sum are taken across ranks; defaults to ``numpy`` for
-        serial execution. See the MPI conventions in the documentation:
+        serial execution with NumPy weights, and to ``Reduction()`` for weights
+        of another array namespace (e.g. CuPy). See the MPI conventions in the
+        documentation:
         https://muspectre.github.io/NuMPI/optimization/#mpi-conventions
     """
 
     def __init__(self, a, target, pnp=None):
+        if is_numpy_array(a) or not hasattr(a, "shape"):
+            # NumPy arrays, lists and scalars: a contiguous float64 NumPy array
+            self.a = np.ascontiguousarray(np.asarray(a).ravel(), dtype=float)
+        else:
+            # Arrays of another namespace (CuPy, ...) stay where they are
+            xp = array_namespace(a)
+            self.a = xp.reshape(xp.asarray(a, dtype=xp.float64), (-1,))
         if pnp is None:
-            pnp = np
+            # Reduction also reduces arrays of other namespaces, on their device
+            pnp = np if is_numpy_array(self.a) else Reduction()
         self.pnp = pnp
-        self.a = np.ascontiguousarray(np.asarray(a).ravel(), dtype=float)
+        self._xp = array_namespace(self.a)
         self.target = float(target)
         self.aTa = float(pnp.sum(self.a * self.a))
         if self.aTa <= 0.0:
@@ -94,6 +112,11 @@ class LinearConstraint:
     def size(self):
         """Length of the local portion of the weight vector."""
         return self.a.size
+
+    def _flat(self, v):
+        """``v`` as a flat array in the namespace and on the device of ``a``."""
+        xp = self._xp
+        return xp.reshape(xp.asarray(v, device=array_device(self.a)), (-1,))
 
     # ------------------------------------------------------------------
     # Closed-form multiplier and tangent projection of a gradient.
@@ -121,15 +144,16 @@ class LinearConstraint:
         -------
         float
         """
-        g = np.asarray(grad).ravel()
+        xp = self._xp
+        g = self._flat(grad)
         if mask is None:
             num = float(self.pnp.sum(self.a * g))
             return num / self.aTa
-        m = np.asarray(mask).ravel().astype(bool)
-        den = float(self.pnp.sum(np.where(m, self.a * self.a, 0.0)))
+        m = xp.astype(self._flat(mask), xp.bool)
+        den = float(self.pnp.sum(xp.where(m, self.a * self.a, 0.0)))
         if den == 0.0:
             return 0.0
-        num = float(self.pnp.sum(np.where(m, self.a * g, 0.0)))
+        num = float(self.pnp.sum(xp.where(m, self.a * g, 0.0)))
         return num / den
 
     def tangent(self, grad, mask=None):
@@ -140,9 +164,10 @@ class LinearConstraint:
         The output satisfies :math:`\langle a_{\mathrm{mask}}, \mathrm{out}_{\mathrm{mask}}\rangle = 0`
         (or the unrestricted form when ``mask is None``).
         """
+        xp = self._xp
         mu = self.multiplier(grad, mask=mask)
-        g = np.asarray(grad)
-        return g - mu * self.a.reshape(g.shape)
+        g = xp.asarray(grad, device=array_device(self.a))
+        return g - mu * xp.reshape(self.a, g.shape)
 
     # ------------------------------------------------------------------
     # Feasibility projection.
@@ -187,25 +212,28 @@ class LinearConstraint:
         ndarray
             Projected point, reshaped to the original shape of ``y``.
         """
-        y_arr = np.asarray(y)
-        y_flat = y_arr.ravel()
+        xp = self._xp
+        dev = array_device(self.a)
+        shape = tuple(xp.asarray(y, device=dev).shape)
+        y_flat = xp.astype(self._flat(y), xp.float64)
         a = self.a
         pnp = self.pnp
         target = self.target
 
-        lo_arr = np.broadcast_to(np.asarray(-np.inf if lo is None else lo,
-                                            dtype=float),
-                                 y_flat.shape)
-        hi_arr = np.broadcast_to(np.asarray(np.inf if hi is None else hi,
-                                            dtype=float),
-                                 y_flat.shape)
+        def bound(value, default):
+            """A bound as a flat float64 array of the length of ``y``."""
+            b = xp.asarray(default if value is None else value, dtype=xp.float64, device=dev)
+            return xp.broadcast_to(xp.reshape(b, (-1,)) if b.ndim > 0 else b, y_flat.shape)
+
+        lo_arr = bound(lo, -np.inf)
+        hi_arr = bound(hi, np.inf)
         if zero_mask is not None:
-            zero_mask = np.asarray(zero_mask).ravel().astype(bool)
+            zero_mask = xp.astype(self._flat(zero_mask), xp.bool)
 
         def Phi(mu):
-            u = np.clip(y_flat - mu * a, lo_arr, hi_arr)
+            u = xp.clip(y_flat - mu * a, lo_arr, hi_arr)
             if zero_mask is not None:
-                u = np.where(zero_mask, 0.0, u)
+                u = xp.where(zero_mask, 0.0, u)
             return float(pnp.sum(a * u)) - target
 
         # Bracket: Phi(-infty) >= 0, Phi(+infty) <= 0 (a >= 0 makes Phi non-
@@ -247,7 +275,7 @@ class LinearConstraint:
                 mu_hi = mu_mid
             mu = 0.5 * (mu_lo + mu_hi)
 
-        x = np.clip(y_flat - mu * a, lo_arr, hi_arr)
+        x = xp.clip(y_flat - mu * a, lo_arr, hi_arr)
         if zero_mask is not None:
-            x = np.where(zero_mask, 0.0, x)
-        return x.reshape(y_arr.shape)
+            x = xp.where(zero_mask, 0.0, x)
+        return xp.reshape(x, shape)
