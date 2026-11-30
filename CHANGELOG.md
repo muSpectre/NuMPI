@@ -14,11 +14,7 @@ v0.19.0 (not yet released)
   Hager & Zhang), and the projection leaves pinned entries in place.
   `l_bfgs_bounded` and `l_bfgs_projected` stall on such problems. Options
   `zero_mask`, `ftol`, `xtol` and a preconditioner `precond` (initial inverse
-  Hessian of the two-loop recursion). Runs on arrays of any array-API namespace
-  (NumPy, CuPy, ...)
-- ENH: `LinearConstraint` accepts weights of any array-API namespace (e.g.
-  CuPy arrays on a GPU); `multiplier`, `tangent` and `project` then stay in that
-  namespace and on that device
+  Hessian of the two-loop recursion)
 
 v0.18.2 (15Nov26)
 -----------------

@@ -201,10 +201,6 @@ $P M P$ is not the inverse of the Hessian restricted to the free entries, a
 preconditioner that is nearly exact on the whole space helps less when many
 entries are pinned.
 
-Like `tr_newton_bounded`, it runs in the array namespace and on the device of
-`x0` (NumPy, CuPy, ...); `fun` gets and returns such arrays, and the weights of
-the `linear_constraint` must live there as well.
-
 ## `tr_newton_bounded`
 
 ```python
