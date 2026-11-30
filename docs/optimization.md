@@ -2,7 +2,7 @@
 
 ```python
 from NuMPI.Optimization import (
-    l_bfgs, l_bfgs_bounded, l_bfgs_projected, tr_newton_bounded,
+    l_bfgs, l_bfgs_bounded, l_bfgs_projected, l_bfgs_subspace, tr_newton_bounded,
     constrained_conjugate_gradients, constrained_conjugate_gradients_with_restart,
     LinearConstraint,
 )
@@ -17,6 +17,7 @@ reduced over the communicator. Without a communicator they run serially.
 | `l_bfgs` | $\min f(x)$ | $f$, $\nabla f$ |
 | `l_bfgs_bounded` | $\min f(x)$ subject to $l \le x \le h$ | $f$, $\nabla f$ |
 | `l_bfgs_projected` | $\min f(x)$ subject to $\langle a, x\rangle = V^\star$ and $l \le x \le h$ | $f$, $\nabla f$ |
+| `l_bfgs_subspace` | $\min f(x)$ subject to $l \le x \le h$, optionally $\langle a, x\rangle = V^\star$; many active bounds | $f$, $\nabla f$ |
 | `tr_newton_bounded` | $\min f(x)$ subject to $l \le x \le h$ | $f$, $\nabla f$, Hessian products |
 | `constrained_conjugate_gradients` | quadratic $f$, $x \ge l$, optionally $\langle a, x\rangle = V^\star$ | $\nabla f$, Hessian products |
 | `constrained_conjugate_gradients_with_restart` | quadratic $f$, $x \ge l$, optionally a prescribed mean of $x$ | $\nabla f$, Hessian products |
@@ -85,8 +86,8 @@ is a reference implementation of a distributed objective.
 
 The L-BFGS and trust-region solvers accept the objective in SciPy's forms:
 
-- `jac=True` (or `None` for `l_bfgs_bounded`, `l_bfgs_projected` and
-  `tr_newton_bounded`): `fun(x, *args)` returns `(energy, gradient)`;
+- `jac=True` (or `None` for `l_bfgs_bounded`, `l_bfgs_projected`,
+  `l_bfgs_subspace` and `tr_newton_bounded`): `fun(x, *args)` returns `(energy, gradient)`;
 - `jac` callable: `fun(x, *args)` returns the energy and `jac(x, *args)` the
   gradient.
 
@@ -145,6 +146,64 @@ back onto $F$. It converges when the infinity norm of the projected gradient
 drops below `gtol`, or when the largest change of an entry of $x$ drops below
 `xtol`. The result contains the Lagrange multiplier of the constraint,
 `multiplier`.
+
+## `l_bfgs_subspace`
+
+```python
+l_bfgs_subspace(fun, x0, args=(), jac=None, bounds_lo=None, bounds_hi=None,
+                zero_mask=None, linear_constraint=None, gtol=1e-5, ftol=0.0,
+                xtol=0.0, maxiter=500, maxcor=10, c1=1e-4, max_halvings=40,
+                comm=None, pnp=None, callback=None, disp=False, precond=None)
+```
+
+L-BFGS with box bounds and, optionally, one [`LinearConstraint`](#linearconstraint),
+for problems where many entries of $x$ sit on a bound at the solution and the
+set of those entries keeps changing during the iteration: the pressure or the
+gap in contact mechanics, or a density between 0 and 1 under a volume
+constraint. `l_bfgs_bounded` and `l_bfgs_projected` can stall on such
+problems: they compute the direction for all entries, clip the trial point,
+and test the Armijo condition against the decrease predicted for the unclipped
+step, so the line search keeps halving; and their curvature pairs are
+differences of masked gradients, which jump whenever an entry changes status.
+`l_bfgs_subspace` instead
+
+- sets the search direction to zero on *pinned* entries (on a bound, with the
+  projected gradient pushing into it) and applies the two-loop recursion to the
+  free entries only;
+- builds the curvature pairs from the raw gradient difference;
+- tests the Armijo condition on the step actually taken after projection,
+  $\langle \nabla f - \mu a, x_\text{try} - x\rangle$, with $\mu$ the
+  multiplier of the equality;
+- keeps the pinned entries where they are when the projection restores the
+  equality;
+- switches to the gradient-based approximate Armijo condition of Hager & Zhang
+  once the energy change reaches roundoff, so that tight tolerances can be met.
+
+With a `linear_constraint`, its multiplier is the $a$-weighted mean of the
+gradient over the free entries and the direction is tangent to the constraint,
+as in `constrained_conjugate_gradients_with_restart`. `zero_mask` pins entries
+to $x = 0$ (they are the bounds $0 \le x \le 0$). It converges when the
+infinity norm of the projected gradient on the free entries drops below `gtol`;
+optionally also when an accepted step changes the energy by less than
+`ftol` times its magnitude, or, for a quasi-Newton step, no entry by more than
+`xtol` (both off by default). The result is then the iterate after that step.
+The result additionally contains `fun`, `jac`, `nfev` and `max_grad`. If
+`callback(x)` returns `True`, the optimization stops and is reported as
+successful.
+
+`precond(v)` applies a symmetric positive definite preconditioner $M$ (an
+approximate inverse Hessian) to an array of the shape of `x0`. It becomes the
+initial inverse Hessian $\gamma P M P$ of the two-loop recursion, with $P$ the
+mask of the free entries and $\gamma = \langle s, y\rangle / \langle y, P M P y\rangle$
+from the free parts of the newest pair; without history the direction is
+$-P M P r$ at unit length. It is applied about twice per iteration. Since
+$P M P$ is not the inverse of the Hessian restricted to the free entries, a
+preconditioner that is nearly exact on the whole space helps less when many
+entries are pinned.
+
+Like `tr_newton_bounded`, it runs in the array namespace and on the device of
+`x0` (NumPy, CuPy, ...); `fun` gets and returns such arrays, and the weights of
+the `linear_constraint` must live there as well.
 
 ## `tr_newton_bounded`
 
@@ -264,6 +323,9 @@ bounded number of reductions.
   *FFT-based methods for solving a rough adhesive contact: Description and
   convergence study*, Tribol. Lett. 66, 29 (2018),
   [doi:10.1007/s11249-017-0980-z](https://doi.org/10.1007/s11249-017-0980-z).
+- W. W. Hager, H. Zhang, *A new conjugate gradient method with guaranteed
+  descent and an efficient line search*, SIAM J. Optim. 16, 170 (2005),
+  [doi:10.1137/030601880](https://doi.org/10.1137/030601880).
 - I. A. Polonsky, L. M. Keer, *A numerical method for solving rough contact
   problems based on the multi-level multi-summation and conjugate gradient
   techniques*, Wear 231, 206 (1999),
