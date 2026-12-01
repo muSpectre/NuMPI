@@ -19,6 +19,10 @@ v0.19.0 (not yet released)
 - ENH: `LinearConstraint` accepts weights of any array-API namespace (e.g.
   CuPy arrays on a GPU); `multiplier`, `tangent` and `project` then stay in that
   namespace and on that device
+- ENH: `LinearConstraint.project` finds the multiplier by safeguarded Newton
+  steps on its piecewise-linear root function instead of bisection: exact to
+  roundoff, with far fewer passes over the data and global sums (each a
+  device-to-host copy on a GPU)
 
 v0.18.2 (15Nov26)
 -----------------
