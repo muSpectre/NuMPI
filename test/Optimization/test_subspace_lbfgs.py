@@ -302,8 +302,31 @@ def test_precond_contact(form):
         results.append(res)
     plain, preconditioned = results
     assert preconditioned.nit < plain.nit
-    # The preconditioner is not rerun when released entries get blocked
-    assert calls[0] <= 2 * (preconditioned.nit + 1)
+    # Twice per iteration, once more for the tangent to the equality; not
+    # rerun when released entries get blocked
+    assert calls[0] <= (3 if form == "pressure" else 2) * (preconditioned.nit + 1)
+
+
+@pytest.mark.parametrize("seed", range(8))
+def test_precond_with_equality_keeps_its_scaling(seed):
+    """Weights over four decades, a box, entries pinned to zero and a
+    weighted equality, with the exact inverse Hessian as preconditioner. Made
+    tangent to the equality in the Euclidean metric, the preconditioned
+    direction loses its scaling and the iteration stalls for most of these
+    seeds; in the metric of the preconditioner it takes a few iterations."""
+    rng = np.random.default_rng(seed)
+    n = 300
+    y, w, a = rng.normal(size=n), 10 ** rng.uniform(-2, 2, size=n), rng.uniform(0.5, 1.5, size=n)
+    zero = rng.random(n) < 0.2
+    options = dict(bounds_lo=0.0, bounds_hi=1.0, zero_mask=zero, linear_constraint=LinearConstraint(a, 30.0),
+                   gtol=1e-12)
+    reference = l_bfgs_subspace(_weighted_quadratic(y, w), np.full(n, 0.1), maxiter=5000, **options)
+    assert reference.success, reference.message
+    res = l_bfgs_subspace(_weighted_quadratic(y, w), np.full(n, 0.1), maxiter=100, precond=lambda v: v / w,
+                          **options)
+    assert res.success, res.message
+    assert res.nit <= 30
+    np.testing.assert_allclose(res.x, reference.x, atol=1e-9)
 
 
 def test_direction_recomputed_if_zeroing_spoils_descent(monkeypatch):

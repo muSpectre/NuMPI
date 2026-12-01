@@ -196,7 +196,11 @@ approximate inverse Hessian) to an array of the shape of `x0`. It becomes the
 initial inverse Hessian $\gamma P M P$ of the two-loop recursion, with $P$ the
 mask of the free entries and $\gamma = \langle s, y\rangle / \langle y, P M P y\rangle$
 from the free parts of the newest pair; without history the direction is
-$-P M P r$ at unit length. It is applied about twice per iteration. Since
+$-P M P r$ at unit length. With a `linear_constraint`, the direction is made
+tangent to it in the metric of $P M P$ (the step of a constraint
+preconditioner, $-P M P (r - \nu a)$), not in the Euclidean metric, which
+would undo the scaling of a preconditioner that varies along $a$. It is
+applied about twice per iteration, three times with a `linear_constraint`. Since
 $P M P$ is not the inverse of the Hessian restricted to the free entries, a
 preconditioner that is nearly exact on the whole space helps less when many
 entries are pinned.

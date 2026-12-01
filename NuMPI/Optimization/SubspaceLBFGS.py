@@ -74,8 +74,10 @@ active set per iteration, and a contact problem needs hundreds of them.
 The optional linear equality is handled as in the Polonsky-Keer constrained
 CG: its multiplier is the ``a``-weighted mean of the gradient over the free
 unknowns, and the search direction is made tangent to the constraint within
-the free subspace. The projection onto the feasible set is
-``LinearConstraint.project``.
+the free subspace; with a preconditioner ``M``, in the metric of ``P M P``
+(the projection of a constraint preconditioner), since a Euclidean projection
+undoes the scaling of a preconditioner that varies along the constraint. The
+projection onto the feasible set is ``LinearConstraint.project``.
 
 Convergence is measured by the infinity norm of the projected gradient over
 the free unknowns (the "free KKT residual"), the same measure as
@@ -198,8 +200,10 @@ def l_bfgs_subspace(
         the same shape. It becomes the initial inverse Hessian ``gamma P M P``
         of the two-loop recursion, with ``P`` the mask of the free unknowns and
         ``gamma = <s, y> / <y, P M P y>`` from the newest pair; without history
-        the direction is ``-P M P r``, taken at unit length. It is applied
-        twice per iteration (more only in the rare case that the direction is
+        the direction is ``-P M P r``, taken at unit length. With a
+        ``linear_constraint`` the direction is made tangent to it in the metric
+        of ``P M P``. It is applied twice per iteration, three times with a
+        ``linear_constraint`` (more only in the rare case that the direction is
         recomputed, see ``_search_direction``). Default ``None``: the scaled
         identity.
 
@@ -506,18 +510,31 @@ def _two_loop_free(q, free, history, gamma, pnp):
     return -q
 
 
-def _tangent(d, free, a, pnp):
+def _tangent(d, free, a, pnp, precond=None):
     """
-    Remove the component of ``d`` along ``a`` within the free unknowns, so
-    that a step along ``d`` keeps ``<a, x>`` unchanged.
+    Remove the component of ``d`` along the constraint within the free
+    unknowns, so that a step along ``d`` keeps ``<a, x>`` unchanged.
+
+    Without ``precond``: the Euclidean projection,
+    ``d - <a_F, d> / <a_F, a_F> a_F``. With it: the projection in the metric
+    of ``P M P``, ``d - <a_F, d> / <a_F, P M P a_F> P M P a_F``, the step of a
+    constraint preconditioner. For ``d = -P M P r`` this is ``-P M P (r - nu a)``
+    with ``nu`` such that the step keeps the constraint. A Euclidean projection
+    would shift ``d`` along ``a`` by the same amount wherever ``M`` scales the
+    step down, and undo the preconditioning (the iteration can stall).
+    Falls back to the Euclidean projection if ``M`` is not positive along
+    ``a_F``.
     """
     if a is None:
         return d
     a_free = np.where(free, a, 0.0)
-    den = float(pnp.sum(a_free * a_free))
+    shift = a_free if precond is None else _masked_operator(precond, free)(a_free)
+    den = float(pnp.sum(a_free * shift))
+    if den <= 0.0 and precond is not None:
+        return _tangent(d, free, a, pnp)
     if den == 0.0:
         return np.zeros_like(d)
-    return d - (float(pnp.sum(a_free * d)) / den) * a_free
+    return d - (float(pnp.sum(a_free * d)) / den) * shift
 
 
 def _search_direction(x, grad, free, r, lo, hi, a, history, pnp):
@@ -544,6 +561,13 @@ def _search_direction(x, grad, free, r, lo, hi, a, history, pnp):
     from the free set and unknowns strictly inside the box can never point
     out of it.
 
+    With a preconditioner and an equality, the direction is made tangent in
+    the metric of ``P M P`` (see ``_tangent``). With curvature pairs in the
+    history this need not descend; then the caller drops the history, and
+    ``-P M P (r - nu a)`` does. Zeroing the blocked unknowns re-tangents in the
+    Euclidean metric: a small correction that needs no further application of
+    the preconditioner.
+
     Returns the direction ``d``, the mask of the unknowns it moves (the free
     set without the blocked unknowns) and the slope ``<grad, d>``. Since ``d``
     is zero on pinned unknowns and tangent to ``a``, the slope equals that of
@@ -555,7 +579,7 @@ def _search_direction(x, grad, free, r, lo, hi, a, history, pnp):
     # takes it from the pair it uses anyway.
     gamma = None if history.precond is None else history.initial_scaling(free)
     d = _two_loop_free(r, free, history, gamma, pnp)
-    d = np.where(free, _tangent(d, free, a, pnp), 0.0)
+    d = np.where(free, _tangent(d, free, a, pnp, history.precond), 0.0)
     zeroed = False
     while True:
         blocked = _blocked(x, d, free, lo, hi)
@@ -572,7 +596,7 @@ def _search_direction(x, grad, free, r, lo, hi, a, history, pnp):
     while True:
         r = _free_residual(grad, free, a, pnp)[0]
         d = _two_loop_free(r, free, history, gamma, pnp)
-        d = np.where(free, _tangent(d, free, a, pnp), 0.0)
+        d = np.where(free, _tangent(d, free, a, pnp, history.precond), 0.0)
         blocked = _blocked(x, d, free, lo, hi)
         if _count(blocked, pnp) == 0:
             return d, free, float(pnp.sum(grad * d))
