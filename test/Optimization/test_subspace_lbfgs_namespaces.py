@@ -174,6 +174,25 @@ def test_zero_mask_and_precond(be):
     np.testing.assert_allclose(be.to_numpy(res.x), np.where(zero, 0, np.maximum(y, -0.5)), atol=1e-12)
 
 
+@pytest.mark.parametrize("inadmissible", [np.inf, np.nan])
+def test_inadmissible_trial_point_rejected(be, inadmissible):
+    """Minimise -sum(x) for x >= 0, where points with x > 1 are inadmissible:
+    the objective returns a non-finite energy and a zero gradient there."""
+    pnp = Reduction()
+
+    def fun_grad(x):
+        be.check(x)
+        if float(pnp.max(x)) > 1.0:
+            return inadmissible, be.xp.zeros_like(x)
+        return -float(pnp.sum(x)), -be.xp.ones_like(x)
+
+    res = l_bfgs_subspace(fun_grad, be.asarray(np.full(4, 0.5)), bounds_lo=0.0, gtol=1e-8, maxiter=50)
+    assert not res.success and res.message == "LINE SEARCH FAILED"
+    be.check(res.x)
+    assert res.fun == -4.0
+    np.testing.assert_array_equal(be.to_numpy(res.x), np.ones(4))
+
+
 def test_preconditioned_contact(be):
     """Pressure control with the stiffness as preconditioner, FFTs on the
     backend."""
