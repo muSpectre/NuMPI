@@ -323,6 +323,26 @@ def test_disp_prints_one_line_per_iteration(capsys):
     assert len(lines) == res.nit + 2  # header and iterations 0 .. nit
 
 
+@pytest.mark.parametrize("inadmissible", [np.inf, np.nan])
+def test_inadmissible_trial_point_rejected(inadmissible):
+    # Minimise -sum(x) for x >= 0; points with x > 1 are inadmissible and the
+    # objective says so with a non-finite energy and a zero gradient
+    def fun(x):
+        if np.any(x > 1.0):
+            return inadmissible, np.zeros_like(x)
+        return -float(np.sum(x)), -np.ones_like(x)
+
+    res = l_bfgs_subspace(fun, np.full(4, 0.5), bounds_lo=0.0, gtol=1e-8, maxiter=50)
+    assert not res.success and res.message == "LINE SEARCH FAILED"
+    assert res.fun == -4.0
+    np.testing.assert_array_equal(res.x, np.ones(4))
+
+
+def test_non_finite_initial_energy_rejected():
+    with pytest.raises(ValueError, match="initial guess"):
+        l_bfgs_subspace(lambda x: (np.inf, np.zeros_like(x)), np.zeros(3))
+
+
 def test_comm_and_pnp_are_exclusive():
     with pytest.raises(ValueError):
         l_bfgs_subspace(lambda x: (0.0, x), np.zeros(3), comm=object(), pnp=np)

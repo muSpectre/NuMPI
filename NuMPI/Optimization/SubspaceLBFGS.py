@@ -142,7 +142,11 @@ def l_bfgs_subspace(
         Objective. If ``jac`` is ``None`` or ``True``, ``fun(x, *args)`` returns
         ``(energy, gradient)``. If ``jac`` is callable, ``fun`` returns only the
         energy and ``jac(x, *args)`` the gradient. The energy must be globally
-        reduced (the same on every rank); the gradient is local.
+        reduced (the same on every rank); the gradient is local. A point at
+        which the energy (or the slope of the gradient along the step) is not
+        finite, e.g. ``inf`` for an inadmissible state, is never accepted: the
+        line search shortens the step instead. The (projected) initial guess
+        must have a finite energy.
     x0 : ndarray
         Initial guess. It is projected onto the feasible set first.
     args : tuple, optional
@@ -247,6 +251,10 @@ def l_bfgs_subspace(
         x = np.asarray(linear_constraint.project(x, lo=lo, hi=hi)).ravel()
     phi, grad = fun_grad(x)
     nfev = 1
+    if not math.isfinite(phi):
+        # The line search compares against this energy: every trial would pass
+        # (or fail) the decrease test regardless of where it lands
+        raise ValueError(f"The energy at the (projected) initial guess is {phi}; it must be finite.")
     history = _History(precond_flat, pnp)  # curvature pairs from raw gradients
     alpha = None  # length of the last accepted step, for disp only
 
@@ -576,7 +584,14 @@ def _sufficient_decrease(phi, phi_try, slope, slope_try, c1):
 
     For a quadratic along the segment, ``phi_try - phi = (slope + slope_try)/2``,
     so this is the Armijo condition itself, just free of cancellation.
+
+    A trial point with a non-finite energy or slope is rejected first. An
+    objective may return ``inf`` for an inadmissible point, typically with a
+    zero gradient, and the round-off test would then read ``inf <= inf`` and
+    accept it.
     """
+    if not (math.isfinite(phi_try) and math.isfinite(slope_try)):
+        return False
     if phi_try <= phi + c1 * slope:
         return True
     energy_at_roundoff = abs(phi_try - phi) <= _ENERGY_ROUNDOFF * max(abs(phi), abs(phi_try))
