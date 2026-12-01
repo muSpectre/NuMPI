@@ -46,7 +46,9 @@ they stall. This solver differs in five points:
    the projected gradient pushing it into that bound is *pinned*: its
    component of the search direction is exactly zero, and the two-loop
    recursion only sees the free components of the gradient and of the stored
-   pairs.
+   pairs. A released unknown (on a bound, but free) whose direction points
+   back out of the box is pinned as well: its component is set to zero,
+   without rerunning the recursion.
 2. **Curvature pairs from the raw gradient.** ``y = grad_new - grad_old`` is
    the plain gradient difference (``y = A s`` exactly for a quadratic). It is
    restricted to the free unknowns only when it is used.
@@ -197,9 +199,9 @@ def l_bfgs_subspace(
         of the two-loop recursion, with ``P`` the mask of the free unknowns and
         ``gamma = <s, y> / <y, P M P y>`` from the newest pair; without history
         the direction is ``-P M P r``, taken at unit length. It is applied
-        twice per iteration, plus once more whenever entries released from a
-        bound are blocked and the direction is recomputed. Default ``None``:
-        the scaled identity.
+        twice per iteration (more only in the rare case that the direction is
+        recomputed, see ``_search_direction``). Default ``None``: the scaled
+        identity.
 
     Returns
     -------
@@ -525,28 +527,61 @@ def _search_direction(x, grad, free, r, lo, hi, a, history, pnp):
     projected gradient on ``free``.
 
     A released unknown (on a bound, but free) can get a direction that points
-    out of the box. Such unknowns are pinned as well and the direction is
-    recomputed. The loop ends: every pass removes unknowns from the free set,
-    and unknowns strictly inside the box can never point out of it.
+    out of the box. Such unknowns are pinned as well: their components are
+    set to zero and the direction is made tangent again, which can block
+    further unknowns (repeated until none is). The two-loop recursion is not
+    rerun for the smaller free set: with a non-local preconditioner each rerun
+    spreads the direction over the whole domain and blocks a few more released
+    unknowns, so the number of reruns grows with the grid, while the zeroed
+    direction serves as well.
+
+    Without an equality the zeroed direction descends whenever the full one
+    does: each zeroed component pointed out of the box against a gradient
+    pushing into it, so it contributed a positive slope. With an equality,
+    unknowns blocked at both bounds can spoil this through the re-tangenting.
+    Only then is the direction recomputed on the smaller free set, as often
+    as entries get blocked; that loop ends, since every pass removes unknowns
+    from the free set and unknowns strictly inside the box can never point
+    out of it.
 
     Returns the direction ``d``, the mask of the unknowns it moves (the free
     set without the blocked unknowns) and the slope ``<grad, d>``. Since ``d``
     is zero on pinned unknowns and tangent to ``a``, the slope equals that of
-    the projected gradient.
+    the projected gradient on the unknowns it moves.
     """
     # With a preconditioner, the scaling of the initial inverse Hessian is
     # taken from the free set before any entry is blocked: one application of
     # the preconditioner per direction. Without one, the two-loop recursion
     # takes it from the pair it uses anyway.
     gamma = None if history.precond is None else history.initial_scaling(free)
+    d = _two_loop_free(r, free, history, gamma, pnp)
+    d = np.where(free, _tangent(d, free, a, pnp), 0.0)
+    zeroed = False
     while True:
+        blocked = _blocked(x, d, free, lo, hi)
+        if _count(blocked, pnp) == 0:
+            break
+        zeroed = True
+        free = free & ~blocked
+        d = np.where(free, _tangent(np.where(free, d, 0.0), free, a, pnp), 0.0)
+    slope = float(pnp.sum(grad * d))
+    if slope < 0 or not zeroed:
+        return d, free, slope
+
+    _log.debug("zeroing the blocked unknowns spoils descent: direction recomputed")
+    while True:
+        r = _free_residual(grad, free, a, pnp)[0]
         d = _two_loop_free(r, free, history, gamma, pnp)
         d = np.where(free, _tangent(d, free, a, pnp), 0.0)
-        blocked = free & (((x <= lo) & (d < 0)) | ((x >= hi) & (d > 0)))
+        blocked = _blocked(x, d, free, lo, hi)
         if _count(blocked, pnp) == 0:
             return d, free, float(pnp.sum(grad * d))
         free = free & ~blocked
-        r = _free_residual(grad, free, a, pnp)[0]
+
+
+def _blocked(x, d, free, lo, hi):
+    """Free unknowns on a bound whose direction points out of the box."""
+    return free & (((x <= lo) & (d < 0)) | ((x >= hi) & (d > 0)))
 
 
 def _masked_operator(operator, mask):

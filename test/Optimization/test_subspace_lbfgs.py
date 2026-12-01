@@ -27,6 +27,7 @@ and compare with the serial or analytic solution.
 import numpy as np
 import pytest
 
+import NuMPI.Optimization.SubspaceLBFGS as subspace_lbfgs
 from NuMPI.Optimization import LinearConstraint, l_bfgs_subspace
 from NuMPI.Testing.Assertions import assert_all_allclose, parallel_assert
 from NuMPI.Tools import Reduction
@@ -277,7 +278,15 @@ def test_precond_contact(form):
     apply_K, apply_G, k_min = contact_operators(n)
     reference = contact_reference(p_mean, n)
     results = []
-    for precond in (None, apply_K if form == "pressure" else lambda v: apply_G(v) + v.mean() / k_min):
+    calls = [0]
+
+    def counted(operator):
+        def precond(v):
+            calls[0] += 1
+            return operator(v)
+        return precond
+
+    for precond in (None, counted(apply_K if form == "pressure" else lambda v: apply_G(v) + v.mean() / k_min)):
         if form == "pressure":
             res = l_bfgs_subspace(fun_grad_p, np.full(n, p_mean), bounds_lo=0.0,
                                   linear_constraint=LinearConstraint(np.ones(n), n * p_mean),
@@ -293,6 +302,37 @@ def test_precond_contact(form):
         results.append(res)
     plain, preconditioned = results
     assert preconditioned.nit < plain.nit
+    # The preconditioner is not rerun when released entries get blocked
+    assert calls[0] <= 2 * (preconditioned.nit + 1)
+
+
+def test_direction_recomputed_if_zeroing_spoils_descent(monkeypatch):
+    """Entries blocked at both bounds under an equality: zeroing them and
+    re-tangenting the direction does not descend here, so the direction is
+    recomputed on the smaller free set. Rare (found by a random search), and
+    not reliably reached through l_bfgs_subspace, hence the direct call."""
+    a = np.array([1.0, 3.0, 1.0, 2.0, 3.0])
+    x = np.array([0.5, 1.0, 0.5, 0.0, 1.0])
+    grad = np.array([-1.0, 1.0, -2.0, -1.0, -3.0])
+    lo, hi = np.zeros(5), np.ones(5)
+    history = subspace_lbfgs._History(None, np)
+    for s, y in (([-1.0, -2.0, -1.0, -2.0, 2.0], [-17.0, -10.0, -1.0, -22.0, 22.0]),
+                 ([-1.0, -1.0, 1.0, 2.0, -1.0], [-18.0, -39.0, 39.0, 44.0, 10.0])):
+        history.add(np.array(s), np.array(y), maxcor=10)
+    free = subspace_lbfgs._free_set(x, grad, lo, hi, a, np)
+    r = subspace_lbfgs._free_residual(grad, free, a, np)[0]
+
+    two_loops = []
+    two_loop = subspace_lbfgs._two_loop_free
+    monkeypatch.setattr(subspace_lbfgs, "_two_loop_free", lambda *args: two_loops.append(1) or two_loop(*args))
+    d, moving, slope = subspace_lbfgs._search_direction(x, grad, free, r, lo, hi, a, history, np)
+
+    assert len(two_loops) == 2  # the first direction and one recomputation
+    assert slope < 0 and slope == pytest.approx(grad @ d)
+    np.testing.assert_array_equal(moving, free & np.array([True, True, True, True, False]))
+    assert np.all(d[~moving] == 0)
+    assert not np.any(((x <= lo) & (d < 0)) | ((x >= hi) & (d > 0)))  # nothing leaves the box
+    assert abs(a @ d) < 1e-14  # tangent to the equality
 
 
 def test_maxiter_reported_as_failure():
