@@ -6,7 +6,7 @@
 
 import numpy as np
 
-from NuMPI.Optimization import l_bfgs_bounded, tr_newton_bounded
+from NuMPI.Optimization import l_bfgs_subspace, tr_newton_bounded
 from NuMPI.Testing.Assertions import assert_all_allclose, parallel_assert
 from NuMPI.Tools import Reduction
 
@@ -196,7 +196,7 @@ def test_agrees_with_lbfgs():
 
     res_tr = tr_newton_bounded(fun_grad, np.zeros(N), hessp, jac=True,
                                bounds_lo=-0.5, bounds_hi=0.5, gtol=1e-10)
-    res_lb = l_bfgs_bounded(fun_grad, np.zeros(N), jac=True,
+    res_lb = l_bfgs_subspace(fun_grad, np.zeros(N), jac=True,
                             bounds_lo=-0.5, bounds_hi=0.5, gtol=1e-5)
 
     assert res_tr.success, res_tr.message

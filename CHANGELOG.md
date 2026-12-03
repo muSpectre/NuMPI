@@ -5,6 +5,13 @@ Change log for NuMPI
 v0.19.0 (not yet released)
 --------------------------
 
+- API: `l_bfgs_bounded` and `l_bfgs_projected` are deprecated and now call
+  `l_bfgs_subspace`, which solves the same problems with the same arguments.
+  Both stalled on problems with many active bounds (hundreds to thousands of
+  evaluations where `l_bfgs_subspace` needs tens; `l_bfgs_projected` often did
+  not converge). The minimiser found is unchanged; the iterates differ, `ftol`
+  and `xtol` now return the iterate after the step that met them, and a failed
+  line search is reported as `LINE SEARCH FAILED`
 - ENH: `l_bfgs_subspace`, a bound-constrained L-BFGS (optionally with one
   `LinearConstraint`) for problems with many active bounds and a changing active
   set, such as contact mechanics or densities under a volume constraint: the
