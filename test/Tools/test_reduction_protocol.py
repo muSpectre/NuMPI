@@ -189,6 +189,6 @@ def test_bounded_lbfgs_with_mugrid_comm():
     # Interior start: from x0 = 0 (on the lower bound) the serial optimizer
     # stalls on rank 0's data too, with or without a communicator.
     res = l_bfgs_subspace(fun, np.full_like(c, 0.75), jac=True, bounds_lo=0.0,
-                         bounds_hi=1.5, gtol=1e-6, comm=world)
+                          bounds_hi=1.5, gtol=1e-6, comm=world)
     assert res.success
     np.testing.assert_allclose(res.x, np.clip(c, 0.0, 1.5), atol=1e-6)
