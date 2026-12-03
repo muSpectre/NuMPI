@@ -197,7 +197,7 @@ def test_agrees_with_lbfgs():
     res_tr = tr_newton_bounded(fun_grad, np.zeros(N), hessp, jac=True,
                                bounds_lo=-0.5, bounds_hi=0.5, gtol=1e-10)
     res_lb = l_bfgs_subspace(fun_grad, np.zeros(N), jac=True,
-                            bounds_lo=-0.5, bounds_hi=0.5, gtol=1e-5)
+                             bounds_lo=-0.5, bounds_hi=0.5, gtol=1e-5)
 
     assert res_tr.success, res_tr.message
     assert res_lb.success, res_lb.message
