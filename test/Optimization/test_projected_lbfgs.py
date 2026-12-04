@@ -11,6 +11,20 @@ from NuMPI.Optimization import LinearConstraint, l_bfgs_projected
 from NuMPI.Testing.Assertions import assert_all_allclose, parallel_assert
 from NuMPI.Tools import Reduction
 
+# l_bfgs_projected is a deprecated wrapper around l_bfgs_subspace. These tests keep
+# running against it so that its interface stays what callers rely on.
+pytestmark = pytest.mark.filterwarnings(
+    "ignore:l_bfgs_projected is deprecated:DeprecationWarning")
+
+
+def test_deprecation_warning():
+    y = np.linspace(-1.0, 2.0, 8)
+    with pytest.warns(DeprecationWarning, match="l_bfgs_subspace"):
+        res = l_bfgs_projected(lambda x: (0.5 * float(np.sum((x - y) ** 2)), x - y), np.full(8, 0.5),
+                               LinearConstraint(np.ones(8), 4.0), jac=True,
+                               bounds_lo=0.0, bounds_hi=1.0)
+    assert res.success
+
 # ----------------------------------------------------------------------------
 # Analytic ground truth for a quadratic with linear equality + box bounds:
 # min ½ ||x - y||^2  s.t.  <a, x> = V*, lo <= x <= hi

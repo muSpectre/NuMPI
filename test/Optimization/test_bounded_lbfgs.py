@@ -11,6 +11,19 @@ from NuMPI.Optimization import l_bfgs_bounded
 from NuMPI.Testing.Assertions import assert_all_allclose, parallel_assert
 from NuMPI.Tools import Reduction
 
+# l_bfgs_bounded is a deprecated wrapper around l_bfgs_subspace. These tests keep
+# running against it so that its interface stays what callers rely on.
+pytestmark = pytest.mark.filterwarnings(
+    "ignore:l_bfgs_bounded is deprecated:DeprecationWarning")
+
+
+def test_deprecation_warning():
+    y = np.linspace(-1.0, 2.0, 8)
+    with pytest.warns(DeprecationWarning, match="l_bfgs_subspace"):
+        res = l_bfgs_bounded(lambda x: (0.5 * float(np.sum((x - y) ** 2)), x - y), np.zeros(8), jac=True,
+                             bounds_lo=0.0, bounds_hi=1.0)
+    assert res.success
+
 # ----------------------------------------------------------------------------
 # Analytic ground truth: on the quadratic 0.5 ||x - y||^2 with lo <= x <= hi,
 # the minimiser is the Euclidean projection clip(y, lo, hi).
@@ -361,7 +374,7 @@ def test_linesearch_failure_returns_unsuccessful():
         gtol=1e-10, max_halvings=0,
     )
     assert not res.success
-    assert res.message == "CONVERGENCE: line-search did not converge"
+    assert res.message == "LINE SEARCH FAILED"
 
 
 def test_maxcor_history_eviction():
