@@ -205,6 +205,10 @@ $P M P$ is not the inverse of the Hessian restricted to the free entries, a
 preconditioner that is nearly exact on the whole space helps less when many
 entries are pinned.
 
+Like `tr_newton_bounded`, it runs in the array namespace and on the device of
+`x0` (NumPy, CuPy, ...); `fun` gets and returns such arrays, and the weights of
+the `linear_constraint` must live there as well.
+
 ## `tr_newton_bounded`
 
 ```python
@@ -308,8 +312,12 @@ $a$ (the local slice) and the global right-hand side `target`. Pass
 The projection has the closed form
 $x_i = \operatorname{clip}(y_i - \mu a_i, l_i, h_i)$, where the multiplier
 $\mu$ is the root of $\sum_i a_i \operatorname{clip}(y_i - \mu a_i, l_i, h_i) = V^\star$.
-For $a \ge 0$ this sum is monotonic in $\mu$, and bisection finds $\mu$ in a
-bounded number of reductions.
+For $a \ge 0$ this sum is non-increasing and piecewise linear in $\mu$, with
+a kink where an entry reaches a bound. A Newton step is exact as soon as no
+entry reaches or leaves a bound on the way, so safeguarded Newton steps
+(bisection when a step leaves the bracket of the root or makes too little
+progress) find $\mu$ to roundoff in a few passes over the data, each with two
+or three global sums.
 
 ## References
 

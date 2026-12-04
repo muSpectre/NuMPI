@@ -151,6 +151,55 @@ def test_project_uniform_weight_matches_analytic_mean():
     np.testing.assert_allclose(shift, shift[0] * np.ones(N), atol=1e-12)
 
 
+def _projection_to_the_last_bit(y, a, target, lo, hi):
+    """Reference: bisection on the multiplier until the bracket ends are
+    neighbouring floats."""
+    def phi(mu):
+        return np.sum(a * np.clip(y - mu * a, lo, hi)) - target
+
+    mu_lo, mu_hi = -1e30, 1e30
+    while True:
+        mu = 0.5 * (mu_lo + mu_hi)
+        if mu in (mu_lo, mu_hi):
+            return np.clip(y - mu * a, lo, hi)
+        if phi(mu) > 0:
+            mu_lo = mu
+        else:
+            mu_hi = mu
+
+
+class _CountingSum:
+    """``pnp`` that counts the global sums."""
+
+    def __init__(self):
+        self.calls = 0
+
+    def sum(self, *args, **kwargs):
+        self.calls += 1
+        return np.sum(*args, **kwargs)
+
+
+@pytest.mark.parametrize("scale", [1.0, 1e-6, 1e4])
+@pytest.mark.parametrize("hi", [1.0, np.inf])
+def test_project_is_exact_in_few_sums(scale, hi):
+    """Newton steps on the piecewise-linear Phi land on the multiplier for any
+    scale of the weights (the multiplier scales with 1 / scale^2), some of
+    them zero, and with or without an upper bound."""
+    rng = np.random.default_rng(5)
+    n = 2000
+    a = scale * rng.uniform(0.2, 1.0, n)
+    a[:40] = 0.0
+    y = rng.uniform(-0.5, 1.5, n)
+    target = 0.6 * np.sum(a * np.clip(y, 0.0, hi))
+    pnp = _CountingSum()
+    x = LinearConstraint(a, target, pnp=pnp).project(y, lo=0.0, hi=hi)
+    expected = _projection_to_the_last_bit(y, a, target, 0.0, hi)
+    np.testing.assert_allclose(x, expected, rtol=0, atol=1e-12)
+    assert abs(np.sum(a * x) - target) <= 1e-13 * abs(target)
+    # The construction takes one sum; each step two or three
+    assert pnp.calls <= 1 + 3 * 8
+
+
 def test_project_target_unreachable_raises_when_above_cap():
     # target > sum(a * hi) is infeasible.
     a = np.array([1.0, 2.0, 3.0])

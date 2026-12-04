@@ -48,4 +48,5 @@ jobs:
         run: |
           source venv/bin/activate
           # -rs lists skips: here the CuPy cases must run, not skip
-          python3 -m pytest test/Optimization/test_bounded_tr_newton_namespaces.py -v -rs
+          python3 -m pytest test/Optimization/test_bounded_tr_newton_namespaces.py \
+            test/Optimization/test_subspace_lbfgs_namespaces.py -v -rs
