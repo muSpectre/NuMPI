@@ -45,6 +45,12 @@ Public entry points
                           ``|f_err| <= eta_f * pred`` for objectives evaluated
                           by truncated inner solves -- robust where a
                           noise-drowned line search stalls.
+- ``l_bfgs_subspace``   : bound-constrained L-BFGS (optionally with one
+                          linear equality) whose search direction lives in
+                          the free subspace, with curvature pairs from the
+                          raw gradient and a line search that tests the step
+                          actually taken. For problems with many active
+                          bounds and a changing active set (contact).
 - ``constrained_conjugate_gradients`` : bound-constrained CG (Bugnicourt
                           et al. 2018), optionally with a linear equality
                           via the ``linear_constraint`` kwarg, or the
@@ -94,3 +100,4 @@ from .CCGWithRestart import \
 from .LBFGS import l_bfgs  # noqa F401
 from .LinearConstraint import LinearConstraint  # noqa F401
 from .ProjectedLBFGS import l_bfgs_projected  # noqa F401
+from .SubspaceLBFGS import l_bfgs_subspace  # noqa F401
