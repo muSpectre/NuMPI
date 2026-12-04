@@ -2,35 +2,6 @@ Change log for NuMPI
 ===================
 
 
-v0.19.0 (not yet released)
---------------------------
-
-- API: `l_bfgs_bounded` and `l_bfgs_projected` are deprecated and now call
-  `l_bfgs_subspace`, which solves the same problems with the same arguments.
-  Both stalled on problems with many active bounds (hundreds to thousands of
-  evaluations where `l_bfgs_subspace` needs tens; `l_bfgs_projected` often did
-  not converge). The minimiser found is unchanged; the iterates differ, `ftol`
-  and `xtol` now return the iterate after the step that met them, and a failed
-  line search is reported as `LINE SEARCH FAILED`
-- ENH: `l_bfgs_subspace`, a bound-constrained L-BFGS (optionally with one
-  `LinearConstraint`) for problems with many active bounds and a changing active
-  set, such as contact mechanics or densities under a volume constraint: the
-  search direction is zero on pinned entries and built from the free entries
-  only, the curvature pairs use the raw gradient, the Armijo test uses the
-  projected step (and, at roundoff, the approximate Armijo condition of
-  Hager & Zhang), and the projection leaves pinned entries in place.
-  `l_bfgs_bounded` and `l_bfgs_projected` stall on such problems. Options
-  `zero_mask`, `ftol`, `xtol` and a preconditioner `precond` (initial inverse
-  Hessian of the two-loop recursion). Runs on arrays of any array-API namespace
-  (NumPy, CuPy, ...)
-- ENH: `LinearConstraint` accepts weights of any array-API namespace (e.g.
-  CuPy arrays on a GPU); `multiplier`, `tangent` and `project` then stay in that
-  namespace and on that device
-- ENH: `LinearConstraint.project` finds the multiplier by safeguarded Newton
-  steps on its piecewise-linear root function instead of bisection: exact to
-  roundoff, with far fewer passes over the data and global sums (each a
-  device-to-host copy on a GPU)
-
 v0.18.2 (15Nov26)
 -----------------
 
