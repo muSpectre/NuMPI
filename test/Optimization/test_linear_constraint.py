@@ -213,3 +213,26 @@ def test_project_target_unreachable_raises_when_below_floor():
     c = LinearConstraint(a, target=-100.0)
     with pytest.raises(RuntimeError):
         c.project(np.array([0.5, 0.5, 0.5]), lo=0.0, hi=1.0)
+
+
+@pytest.mark.parametrize("scale", [1e-18, 1.0, 1e12])
+def test_project_tolerance_is_relative(scale):
+    """The stopping tolerance is relative to the terms of the constraint: with
+    an absolute 1e-14, any point passed for weights and a target of 1e-18."""
+    rng = np.random.default_rng(0)
+    n = 200
+    a = scale * rng.uniform(0.5, 1.5, n)
+    y = rng.uniform(0.0, 1.0, n)
+    target = 0.3 * a.sum()
+    x = LinearConstraint(a, target).project(y, lo=0.0, hi=1.0)
+    assert abs(a @ x - target) <= 1e-12 * abs(target)
+    assert x.min() >= 0.0 and x.max() <= 1.0
+
+
+def test_project_warns_if_the_steps_do_not_suffice():
+    rng = np.random.default_rng(1)
+    n = 500
+    a = rng.uniform(0.5, 1.5, n)
+    y = rng.normal(size=n) * 10
+    with pytest.warns(RuntimeWarning, match="constraint is violated"):
+        LinearConstraint(a, 0.3 * a.sum()).project(y, lo=0.0, hi=1.0, max_iter=1)
