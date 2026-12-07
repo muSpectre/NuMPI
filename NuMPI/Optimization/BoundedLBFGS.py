@@ -50,7 +50,12 @@ import logging
 import numpy as np
 
 from ..Tools import Reduction
-from ._lbfgs_helpers import _armijo, _kkt_residual, _twoloop_direction
+from ._lbfgs_helpers import (
+    _armijo,
+    _free_mask,
+    _kkt_residual,
+    _twoloop_direction,
+)
 from .Result import OptimizeResult
 
 _log = logging.getLogger(__name__)
@@ -215,8 +220,16 @@ def l_bfgs_bounded(
     for iteration in range(1, maxiter + 1):
         # L-BFGS search direction from the KKT-masked gradient (all 1D).
         d = _twoloop_direction(r_free, s_hist, y_hist, rho_hist, pnp)
-        if zero_mask is not None:
-            d = np.where(zero_mask, 0.0, d)
+        # The direction lives in the free subspace. The two-loop recursion
+        # adds multiples of the stored steps, which are nonzero on entries
+        # that were free then and sit on a bound now. A step that moves
+        # such an entry back into the box raises the objective, but
+        # <r_free, d> does not see it (r_free is zero there), so the Armijo
+        # test would predict a decrease the step does not deliver and the
+        # line search would halve again and again. Masking leaves
+        # <r_free, d> unchanged.
+        d = np.where(
+            _free_mask(grad, x, bounds_lo, bounds_hi, zero_mask), d, 0.0)
 
         gd = pnp.sum(r_free * d)
         if gd >= 0.0:
