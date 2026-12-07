@@ -3,6 +3,52 @@ Change log for NuMPI
 
 <!-- towncrier release notes start -->
 
+v0.19.0 (07Dec26)
+-----------------
+
+- ENH: `l_bfgs_subspace`, a bound-constrained L-BFGS (optionally with one
+  `LinearConstraint`) for problems with many active bounds and a changing active
+  set, such as contact mechanics or densities under a volume constraint: the
+  search direction is zero on pinned entries and built from the free entries
+  only, the curvature pairs use the raw gradient, the Armijo test uses the
+  projected step (and, at roundoff, the approximate Armijo condition of
+  Hager & Zhang), and the projection leaves pinned entries in place.
+  `l_bfgs_bounded` and `l_bfgs_projected` stall on such problems. Options
+  `zero_mask`, `ftol`, `xtol` and a preconditioner `precond` (initial inverse
+  Hessian of the two-loop recursion). Runs on arrays of any array-API namespace
+  (NumPy, CuPy, ...)
+- ENH: `LinearConstraint` accepts weights of any array-API namespace (e.g.
+  CuPy arrays on a GPU); `multiplier`, `tangent` and `project` then stay in that
+  namespace and on that device
+- ENH: `LinearConstraint.project` finds the multiplier by safeguarded Newton
+  steps on its piecewise-linear root function instead of bisection: exact to
+  roundoff, with far fewer passes over the data and global sums (each a
+  device-to-host copy on a GPU)
+- BUG: `l_bfgs_bounded` keeps its search direction in the free subspace. The
+  two-loop recursion left nonzero components on entries that sit on a bound;
+  moving those back into the box raised the objective while the Armijo test
+  predicted a decrease, so the line search halved 3 to 10 times per
+  iteration. On coupled quadratics with active bounds the number of
+  evaluations drops from several hundred or thousand to that of SciPy's
+  L-BFGS-B; the minimiser is unchanged
+- BUG: `LinearConstraint.project` stops on a tolerance relative to the terms of the constraint (an absolute one accepted any
+  point for very small weights) and warns if its steps do not suffice to meet the constraint
+- BUG: `tr_newton_bounded` takes an unknown to be on a bound where it equals it, not within 1e-12 of it, and a projected
+  gradient equal to `gtol` as converged; its callback can stop the run by returning `True`
+- BUG: `tr_newton_bounded` ends when a Hessian-vector product or the gradient is not finite (the subproblem ran to its
+  last iteration), rejects a trial point whose energy is not finite, and refuses a start whose energy is not
+- API: `l_bfgs_bounded` and `l_bfgs_projected` are deprecated and now call
+  `l_bfgs_subspace`, which solves the same problems with the same arguments.
+  Both stalled on problems with many active bounds (hundreds to thousands of
+  evaluations where `l_bfgs_subspace` needs tens; `l_bfgs_projected` often did
+  not converge). The iterates differ. `ftol` and `xtol` return the iterate after
+  the step that met them, the tolerance `gtol` is met with `<=`, a failed line
+  search is reported as `LINE SEARCH FAILED` and a stop by the callback as
+  `STOPPED BY CALLBACK`, a start with a non-finite energy raises `ValueError`,
+  and the result has the number of evaluations `nfev`
+- PERF: `tr_newton_bounded` saves one Hessian-vector product per iteration whose step the bounds did not clip
+- CI: Tagging a release creates its page on GitHub from the version's section of the change log
+
 v0.18.2 (15Nov26)
 -----------------
 
