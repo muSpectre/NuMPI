@@ -22,11 +22,12 @@
 # SOFTWARE.
 #
 """
-Shared helper of the bound-constrained solvers: the gradient on the free
-entries.
+Shared helpers of the bound-constrained solvers: the gradient on the free
+entries and the mask of the free entries.
 """
 
 from array_api_compat import array_namespace
+from array_api_compat import device as array_device
 
 
 def _kkt_residual(grad, x, lo, hi, zero_mask=None, tol_box=1e-12):
@@ -51,3 +52,18 @@ def _kkt_residual(grad, x, lo, hi, zero_mask=None, tol_box=1e-12):
     if hi is not None:
         r = xp.where((x >= hi - tol_box) & (grad <= 0.0), 0.0, r)
     return r
+
+
+def _free_mask(grad, x, lo, hi, zero_mask=None, tol_box=1e-12):
+    """Boolean mask of the *free* variables: not pinned, and not sitting on an
+    active box face with the gradient pointing further into it (the complement
+    of the components :func:`_kkt_residual` zeroes)."""
+    xp = array_namespace(x)
+    free = xp.ones(x.shape, dtype=xp.bool, device=array_device(x))
+    if zero_mask is not None:
+        free &= ~zero_mask
+    if lo is not None:
+        free &= ~((x <= lo + tol_box) & (grad >= 0.0))
+    if hi is not None:
+        free &= ~((x >= hi - tol_box) & (grad <= 0.0))
+    return free

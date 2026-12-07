@@ -1,6 +1,7 @@
 Change log for NuMPI
 ===================
 
+<!-- towncrier release notes start -->
 
 v0.18.2 (15Nov26)
 -----------------

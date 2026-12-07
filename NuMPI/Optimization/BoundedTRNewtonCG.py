@@ -76,25 +76,10 @@ from array_api_compat import array_namespace
 from array_api_compat import device as array_device
 
 from ..Tools import Reduction
-from ._lbfgs_helpers import _kkt_residual
+from ._lbfgs_helpers import _free_mask, _kkt_residual
 from .Result import OptimizeResult
 
 _log = logging.getLogger(__name__)
-
-
-def _free_mask(grad, x, lo, hi, zero_mask, tol_box=1e-12):
-    """Boolean mask of the *free* variables: not pinned, and not sitting on an
-    active box face with the gradient pointing further into it (the complement
-    of the components :func:`_kkt_residual` zeroes)."""
-    xp = array_namespace(x)
-    free = xp.ones(x.shape, dtype=xp.bool, device=array_device(x))
-    if zero_mask is not None:
-        free &= ~zero_mask
-    if lo is not None:
-        free &= ~((x <= lo + tol_box) & (grad >= 0.0))
-    if hi is not None:
-        free &= ~((x >= hi - tol_box) & (grad <= 0.0))
-    return free
 
 
 def _to_boundary(s, d, sds, dds, sdd, delta):
