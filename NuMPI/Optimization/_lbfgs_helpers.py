@@ -22,38 +22,12 @@
 # SOFTWARE.
 #
 """
-Shared helpers for the projected / bound-constrained L-BFGS solvers.
-
-Kept generic: the functions operate on plain arrays and only touch MPI
-through the caller-supplied ``pnp`` reduction wrapper.
+Shared helpers of the bound-constrained solvers: the gradient on the free
+entries and the mask of the free entries.
 """
 
-import numpy as np
 from array_api_compat import array_namespace
 from array_api_compat import device as array_device
-
-
-def _twoloop_direction(g, s_hist, y_hist, rho_hist, pnp):
-    """
-    Two-loop L-BFGS recursion: returns ``-H * g`` where ``H`` is the L-BFGS
-    Hessian approximation with Nocedal-Wright's ``gamma = <s, y>/<y, y>``
-    initial scaling on the newest pair (identity if the history is empty).
-
-    Histories are most-recent-first lists.
-    """
-    q = g.copy()
-    n = len(s_hist)
-    a = np.empty(n)
-    for k in range(n):  # newest -> oldest
-        a[k] = rho_hist[k] * pnp.sum(s_hist[k] * q)
-        q -= a[k] * y_hist[k]
-    if n > 0:
-        gamma = pnp.sum(s_hist[0] * y_hist[0]) / pnp.sum(y_hist[0] * y_hist[0])
-        q *= gamma
-    for k in range(n - 1, -1, -1):  # oldest -> newest
-        beta = rho_hist[k] * pnp.sum(y_hist[k] * q)
-        q += (a[k] - beta) * s_hist[k]
-    return -q
 
 
 def _kkt_residual(grad, x, lo, hi, zero_mask=None, tol_box=1e-12):
@@ -93,18 +67,3 @@ def _free_mask(grad, x, lo, hi, zero_mask=None, tol_box=1e-12):
     if hi is not None:
         free &= ~((x >= hi - tol_box) & (grad <= 0.0))
     return free
-
-
-def _armijo(fun_grad, x, d, phi, gd, project, *, c1, max_halvings, alpha_init):
-    """
-    Projected backtracking line search. Returns
-    ``(x_new, phi_new, grad_new, alpha)`` on success, ``None`` on failure.
-    """
-    alpha = alpha_init
-    for _ in range(max_halvings):
-        x_try = project(x + alpha * d)
-        phi_try, grad_try = fun_grad(x_try)
-        if phi_try <= phi + c1 * alpha * gd:
-            return x_try, phi_try, grad_try, alpha
-        alpha *= 0.5
-    return None

@@ -1,5 +1,5 @@
 #
-# Copyright 2026 Lars Pastewka
+# Copyright 2026 Martin Ladecky
 #
 # ### MIT license
 #
@@ -22,43 +22,19 @@
 # SOFTWARE.
 #
 """
-Bound-constrained L-BFGS with optional index pinning.
+Deprecated: ``l_bfgs_bounded`` is now ``l_bfgs_subspace``.
 
-Feasible set:
-
-    F = { x : lo <= x <= hi, x[zero_mask] = 0 }
-
-Each iteration:
-
-1. Build the box-active-masked gradient ``r_free`` (components where ``x``
-   sits on an active bound *and* the gradient points further into the bound
-   are zeroed; contact nodes are always zeroed).
-2. Form a two-loop L-BFGS direction from ``(s, y)`` pairs *of masked
-   gradients* — ties the Hessian approximation to the free subspace, which
-   is the only place the iterate can actually move.
-3. Backtracking Armijo line search with the projection arc
-   ``x_try = Pi_F(x + alpha * d)``, where ``Pi_F`` is elementwise clipping.
-
-Convergence is measured by the infinity-norm of ``r_free`` ("free KKT
-residual"), which is scale-invariant in N.
-
-MPI-parallel: all reductions go through the caller-supplied ``pnp``.
+``l_bfgs_bounded`` computed its search direction for all unknowns and tested
+the Armijo condition against the decrease predicted for the unclipped step. On
+problems with many active bounds it needed several evaluations per iteration
+and could stall. :func:`~NuMPI.Optimization.l_bfgs_subspace` solves the same
+problem with the same arguments (plus a preconditioner and a linear equality)
+and replaces it. This module keeps the old name as a thin wrapper.
 """
 
-import logging
+import warnings
 
-import numpy as np
-
-from ..Tools import Reduction
-from ._lbfgs_helpers import (
-    _armijo,
-    _free_mask,
-    _kkt_residual,
-    _twoloop_direction,
-)
-from .Result import OptimizeResult
-
-_log = logging.getLogger(__name__)
+from .SubspaceLBFGS import l_bfgs_subspace
 
 
 def l_bfgs_bounded(
@@ -82,272 +58,51 @@ def l_bfgs_bounded(
     disp=False,
 ):
     """
-    Bound-constrained L-BFGS with optional index pinning.
+    Bound-constrained L-BFGS. Deprecated: call
+    :func:`~NuMPI.Optimization.l_bfgs_subspace` instead, which this function
+    does with the same arguments.
 
-    Parameters
-    ----------
-    fun : callable
-        Objective. If ``jac`` is ``True`` (or ``None``), ``fun(x, *args)``
-        must return ``(energy, gradient)``. If ``jac`` is a callable,
-        ``fun`` returns only the energy and ``jac(x, *args)`` returns the
-        gradient.
-    x0 : ndarray
-        Initial guess. Will be projected onto ``F`` before the loop starts.
-    args : tuple, optional
-        Extra positional arguments forwarded to ``fun`` / ``jac``.
-    jac : bool or callable, optional
-        See ``fun``. Default ``None`` means ``jac=True`` (fused).
-    bounds_lo, bounds_hi : array_like or scalar, optional
-        Box bounds. ``None`` means unbounded on that side.
-    zero_mask : array_like of bool, optional
-        Indices pinned to ``x = 0`` (e.g. contact nodes).
-    gtol : float, optional
-        Convergence tolerance on the infinity norm of the box-masked
-        gradient. Default 1e-5.
-    maxiter : int, optional
-        Maximum number of outer iterations. Default 500.
-    maxcor : int, optional
-        L-BFGS memory (number of ``(s, y)`` pairs retained). Default 10.
-    c1 : float, optional
-        Armijo sufficient-decrease coefficient. Default 1e-4.
-    max_halvings : int, optional
-        Maximum step halvings per line search. Default 40.
-    comm, pnp : MPI.Comm or Reduction, optional
-        MPI communicator or pre-built reduction wrapper. Pass one, not both.
-    callback : callable, optional
-        ``callback(x)`` called after each iteration. If it returns
-        ``True``, the optimization stops immediately with
-        ``success=True`` — use this for a custom stopping criterion.
-    disp : bool, optional
-        Print a per-iteration diagnostic table.
+    What changes for callers of the former implementation:
 
-    Returns
-    -------
-    OptimizeResult
+    - The iterates differ; the minimiser found is the same (for a non-convex
+      objective it may be another local minimum).
+    - When ``ftol`` or ``xtol`` stops the iteration, the result is the iterate
+      after the step that met the criterion, not the one before it.
+    - A failed line search is reported with the message
+      ``"LINE SEARCH FAILED"``, a direction that does not descend with
+      ``"NO DESCENT DIRECTION"``.
+    - ``x0`` may be an array of any array-API namespace; the result is in that
+      namespace.
 
-    Notes
-    -----
-    **MPI contract.** ``x``, the gradient, ``bounds_lo``, ``bounds_hi`` and
-    ``zero_mask`` are all *local* per-rank slices of the global problem; the
-    scalar energy returned by ``fun`` is **global** (same on every rank).
-    The scalar energy in particular must be globally reduced before being
-    returned — otherwise ranks disagree in the Armijo acceptance test and
-    the iterates diverge silently across ranks. See the MPI conventions in
-    the documentation for details and a worked example:
-    https://muspectre.github.io/NuMPI/optimization/#mpi-conventions
+    Parameters and return value are those of
+    :func:`~NuMPI.Optimization.l_bfgs_subspace`.
     """
-    if comm is not None:
-        if pnp is not None:
-            raise RuntimeError("Please specify either `comm` or `pnp`, not both.")
-        pnp = Reduction(comm)
-    elif pnp is None:
-        pnp = np
-
-    original_shape = np.asarray(x0).shape
-
-    # Work internally on the flattened (1D) iterate so that the iterate, the
-    # gradient and the L-BFGS (s, y) history all share a single shape; the
-    # two-loop recursion then never mixes raveled and n-D arrays. The user's
-    # ``fun``/``jac`` and ``callback`` still see the original n-D shape, and the
-    # result is reshaped back to it. ``x``, the gradient, the bounds and the
-    # zero mask are all handled per-rank; flattening is purely local.
-    def _flat(a):
-        return a if (a is None or np.isscalar(a)) else np.asarray(a).ravel()
-
-    bounds_lo = _flat(bounds_lo)
-    bounds_hi = _flat(bounds_hi)
-    zero_mask = (
-        None if zero_mask is None else np.asarray(zero_mask).ravel().astype(bool)
+    warnings.warn(
+        "l_bfgs_bounded is deprecated and will be removed in a future release; "
+        "use l_bfgs_subspace, which takes the same arguments.",
+        DeprecationWarning,
+        stacklevel=2,
     )
-
-    if jac is True or jac is None:
-
-        def fun_grad(x):
-            phi, g = fun(x.reshape(original_shape), *args)
-            return phi, np.asarray(g).ravel()
-
-    elif jac is False:
-        raise NotImplementedError("Numerical evaluation of gradient not implemented")
-    else:
-
-        def fun_grad(x):
-            xr = x.reshape(original_shape)
-            return fun(xr, *args), np.asarray(jac(xr, *args)).ravel()
-
-    def project(y):
-        if bounds_lo is None and bounds_hi is None:
-            z = np.asarray(y, dtype=float)
-        else:
-            z = np.clip(y, bounds_lo, bounds_hi)
-        if zero_mask is not None:
-            z = np.where(zero_mask, 0.0, z)
-        return z
-
-    def _finish(success, x, phi, grad, nit, residual, message):
-        # Return the iterate and gradient in the caller's original shape.
-        return _result(
-            success, np.asarray(x).reshape(original_shape), phi,
-            np.asarray(grad).reshape(original_shape), nit, residual, message,
-        )
-
-    # --- Feasible starting iterate --------------------------------------
-    x = project(np.asarray(x0, dtype=float).ravel())
-    phi, grad = fun_grad(x)
-
-    r_free = _kkt_residual(
-        grad, x, lo=bounds_lo, hi=bounds_hi, zero_mask=zero_mask
-    )
-    r_norm = pnp.max(np.abs(r_free))
-
-    # L-BFGS and the Armijo test operate on the KKT-masked gradient `r_free`,
-    # not on the raw gradient. Box-active nodes with the "right sign" gradient
-    # (pointing further into the bound) can't move; including their
-    # contribution in <gradient, d> overstates the expected decrease and
-    # causes the line search to reject steps that are in fact optimal.
-    s_hist, y_hist, rho_hist = [], [], []
-
-    if disp and (comm is None or pnp is np or comm.rank == 0):
-        print(f"{'iter':<5} {'f':<14} {'|r|inf_free':<14} {'alpha':<8}")
-        print("-" * 46)
-        print(f"{0:<5d} {phi:<14.6e} {r_norm:<14.4e} {'-':<8}")
-
-    if r_norm < gtol:
-        return _finish(
-            True, x, phi, grad, 0, r_norm,
-            "CONVERGENCE: NORM_OF_PROJECTED_GRADIENT_<=_GTOL",
-        )
-
-    for iteration in range(1, maxiter + 1):
-        # L-BFGS search direction from the KKT-masked gradient (all 1D).
-        d = _twoloop_direction(r_free, s_hist, y_hist, rho_hist, pnp)
-        # The direction lives in the free subspace. The two-loop recursion
-        # adds multiples of the stored steps, which are nonzero on entries
-        # that were free then and sit on a bound now. A step that moves
-        # such an entry back into the box raises the objective, but
-        # <r_free, d> does not see it (r_free is zero there), so the Armijo
-        # test would predict a decrease the step does not deliver and the
-        # line search would halve again and again. Masking leaves
-        # <r_free, d> unchanged.
-        d = np.where(
-            _free_mask(grad, x, bounds_lo, bounds_hi, zero_mask), d, 0.0)
-
-        gd = pnp.sum(r_free * d)
-        if gd >= 0.0:
-            # Stale curvature produced a non-descent direction: reset.
-            s_hist.clear()
-            y_hist.clear()
-            rho_hist.clear()
-            d = -r_free.copy()
-            gd = pnp.sum(r_free * d)
-
-        # Projected Armijo backtracking. If the L-BFGS direction fails the
-        # line search (typically because the active set just flipped), fall
-        # back to scaled steepest descent once before bailing out.
-        step = _armijo(
-            fun_grad, x, d, phi, gd, project,
-            c1=c1, max_halvings=max_halvings, alpha_init=1.0,
-        )
-        if step is None:
-            s_hist.clear()
-            y_hist.clear()
-            rho_hist.clear()
-            d = -r_free.copy()
-            gd = pnp.sum(r_free * d)
-            g_norm = np.sqrt(pnp.sum(r_free * r_free))
-            alpha_init = 1.0 / g_norm if g_norm > 0 else 1.0
-            step = _armijo(
-                fun_grad, x, d, phi, gd, project,
-                c1=c1, max_halvings=max_halvings, alpha_init=alpha_init,
-            )
-        if step is None:
-            _log.info("line-search did not converge")
-            return _finish(
-                False, x, phi, grad, iteration, r_norm,
-                "CONVERGENCE: line-search did not converge",
-            )
-        x_new, phi_new, grad_new, alpha = step
-
-        r_free_new = _kkt_residual(
-            np.asarray(grad_new), x_new,
-            lo=bounds_lo, hi=bounds_hi, zero_mask=zero_mask,
-        )
-
-        # L-BFGS curvature pair uses the KKT-masked gradient so the Hessian
-        # approximation tracks the "free" subspace on which the optimiser
-        # actually moves, not components pinned by the box.
-        s = x_new - x
-        y = r_free_new - r_free
-        sy = pnp.sum(s * y)
-        s_norm = np.sqrt(pnp.sum(s * s))
-        y_norm = np.sqrt(pnp.sum(y * y))
-        if sy > 1e-12 * (s_norm * y_norm + np.finfo(float).eps):
-            s_hist.insert(0, s.copy())
-            y_hist.insert(0, y.copy())
-            rho_hist.insert(0, 1.0 / sy)
-            if len(s_hist) > maxcor:
-                s_hist.pop()
-                y_hist.pop()
-                rho_hist.pop()
-
-        if xtol > 0:
-            if pnp.max(np.abs(x_new - x)) < xtol:
-                return _finish(
-                    True,
-                    x,
-                    phi,
-                    grad,
-                    iteration,
-                    r_norm,
-                    "CONVERGENCE: NORM_OF_VARIABLE_STEP_<=_XTOL",
-                )
-
-        if ftol > 0:
-            if abs(phi_new - phi) < ftol * max(1, abs(phi_new), abs(phi)):
-                return _finish(
-                    True,
-                    x,
-                    phi,
-                    grad,
-                    iteration,
-                    r_norm,
-                    "CONVERGENCE: REL_REDUCTION_OF_F_<=_FTOL",
-                )
-
-        x, phi, grad, r_free = x_new, phi_new, grad_new, r_free_new
-        r_norm = pnp.max(np.abs(r_free))
-
-        if disp and (comm is None or pnp is np or comm.rank == 0):
-            print(f"{iteration:<5d} {phi:<14.6e} {r_norm:<14.4e} {alpha:<8.2e}")
-
-        if callback is not None:
-            stop = callback(x.reshape(original_shape))
-            if stop is True:
-                return _finish(
-                    True, x, phi, grad, iteration, r_norm,
-                    "CONVERGENCE: NORM_OF_custom_stop_crit_<= _csc_tol",
-                )
-
-        if r_norm < gtol:
-            return _finish(
-                True, x, phi, grad, iteration, r_norm,
-                "CONVERGENCE: NORM_OF_PROJECTED_GRADIENT_<=_GTOL",
-            )
-
-    return _finish(
-        False, x, phi, grad, maxiter, r_norm,
-        "NO CONVERGENCE: MAXITERATIONS REACHED",
-    )
-
-
-def _result(success, x, phi, grad, nit, residual, message):
-    return OptimizeResult(
-        {
-            "success": bool(success),
-            "x": x,
-            "fun": phi,
-            "jac": grad,
-            "nit": int(nit),
-            "message": message,
-            "max_grad": float(residual),
-        }
+    if comm is not None and pnp is not None:
+        # the exception type of the former implementation
+        raise RuntimeError("Pass either comm or pnp, not both.")
+    return l_bfgs_subspace(
+        fun,
+        x0,
+        args=args,
+        jac=jac,
+        bounds_lo=bounds_lo,
+        bounds_hi=bounds_hi,
+        zero_mask=zero_mask,
+        gtol=gtol,
+        ftol=ftol,
+        xtol=xtol,
+        maxiter=maxiter,
+        maxcor=maxcor,
+        c1=c1,
+        max_halvings=max_halvings,
+        comm=comm,
+        pnp=pnp,
+        callback=callback,
+        disp=disp,
     )

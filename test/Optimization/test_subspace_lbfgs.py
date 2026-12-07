@@ -342,8 +342,7 @@ def test_direction_recomputed_if_zeroing_spoils_descent(monkeypatch):
     for s, y in (([-1.0, -2.0, -1.0, -2.0, 2.0], [-17.0, -10.0, -1.0, -22.0, 22.0]),
                  ([-1.0, -1.0, 1.0, 2.0, -1.0], [-18.0, -39.0, 39.0, 44.0, 10.0])):
         history.add(np.array(s), np.array(y), maxcor=10)
-    free = subspace_lbfgs._free_set(x, grad, lo, hi, a, np)
-    r = subspace_lbfgs._free_residual(grad, free, a, np)[0]
+    free, r = subspace_lbfgs._free_set_and_residual(x, grad, lo, hi, a, 0.0, np)[:2]
 
     two_loops = []
     two_loop = subspace_lbfgs._two_loop_free
@@ -356,6 +355,94 @@ def test_direction_recomputed_if_zeroing_spoils_descent(monkeypatch):
     assert np.all(d[~moving] == 0)
     assert not np.any(((x <= lo) & (d < 0)) | ((x >= hi) & (d > 0)))  # nothing leaves the box
     assert abs(a @ d) < 1e-14  # tangent to the equality
+
+
+# ---------------------------------------------------------------------------
+# Equality with no weighted unknown strictly inside the box
+# ---------------------------------------------------------------------------
+
+_LINEAR_COST = np.arange(1.0, 41.0)
+_LINEAR_MINIMISER = np.where(np.arange(40) < 10, 1.0, 0.0)
+
+
+def _linear(x):
+    return float(_LINEAR_COST @ x), _LINEAR_COST.copy()
+
+
+@pytest.mark.parametrize("start", ["inside", "minimiser", "worst vertex", "other vertex"])
+def test_minimiser_without_an_unknown_inside_the_box(start):
+    """min c.x with sum(x) = 10 in [0, 1]^40: the minimiser has every unknown
+    on a bound. The multiplier of the equality is the weighted mean of the
+    gradient over the unknowns inside the box; where there are none, the
+    unknowns on the bounds define it. The minimiser is recognised as one
+    (it was "NO DESCENT DIRECTION"), and any other vertex is left (it was
+    reported as converged)."""
+    x0 = {"inside": np.full(40, 0.25), "minimiser": _LINEAR_MINIMISER,
+          "worst vertex": _LINEAR_MINIMISER[::-1], "other vertex": np.roll(_LINEAR_MINIMISER, 7)}[start]
+    res = l_bfgs_subspace(_linear, x0.copy(), bounds_lo=0.0, bounds_hi=1.0,
+                          linear_constraint=LinearConstraint(np.ones(40), 10.0))
+    assert res.success and "PROJECTED_GRADIENT" in res.message, res.message
+    assert res.max_grad == 0.0
+    np.testing.assert_allclose(res.x, _LINEAR_MINIMISER, atol=1e-12)
+    if start == "minimiser":
+        assert res.nit == 0 and res.nfev == 1
+
+
+def test_vertex_start_of_a_quadratic_is_left():
+    """0.5 |x - t|^2 with sum(x) = 2 in [0, 1]^4 from the vertex (1, 1, 0, 0):
+    it was returned as converged, with f = 10 where the minimum is 8."""
+    target = np.array([2.0, 2.0, 3.0, 3.0])
+    res = l_bfgs_subspace(lambda x: (0.5 * float(np.sum((x - target) ** 2)), x - target),
+                          np.array([1.0, 1.0, 0.0, 0.0]), bounds_lo=0.0, bounds_hi=1.0,
+                          linear_constraint=LinearConstraint(np.ones(4), 2.0))
+    assert res.success, res.message
+    np.testing.assert_allclose(res.x, [0.0, 0.0, 1.0, 1.0], atol=1e-12)
+    assert res.fun == pytest.approx(8.0)
+
+
+@pytest.mark.parametrize("seed", range(5))
+def test_random_binary_start_with_volume_constraint(seed):
+    """A 0/1 start design under a volume constraint, with a gradient that is
+    negative everywhere (compliance-like): the solver did not leave it."""
+    n = 200
+    c, weights, _, eps = compliance_data(n, seed=seed)
+    x0 = (np.random.default_rng(seed).random(n) < 0.4).astype(float)
+    target = float(weights @ x0)  # the start is feasible as it is
+    res = l_bfgs_subspace(_compliance(c, eps), x0.copy(), bounds_lo=0.0, bounds_hi=1.0,
+                          linear_constraint=LinearConstraint(weights, target), gtol=1e-8, maxiter=2000)
+    assert res.success and res.nit > 0, res.message
+    np.testing.assert_allclose(res.x, compliance_minimiser(c, weights, target, eps), atol=1e-6)
+
+
+def test_free_unknowns_without_weight_keep_their_direction():
+    """Weights (1, 1, 0, 0) with the weighted unknowns on their upper bound:
+    the direction of the others is tangent to the equality as it is. It was
+    set to zero ("NO DESCENT DIRECTION")."""
+    centre = np.array([0.5, 0.5, 0.3, 0.7])
+    res = l_bfgs_subspace(lambda x: (0.5 * float(np.sum((x - centre) ** 2)), x - centre),
+                          np.array([1.0, 1.0, 0.0, 0.0]), bounds_lo=0.0, bounds_hi=1.0,
+                          linear_constraint=LinearConstraint(np.array([1.0, 1.0, 0.0, 0.0]), 2.0))
+    assert res.success, res.message
+    np.testing.assert_allclose(res.x, [1.0, 1.0, 0.3, 0.7], atol=1e-6)
+
+
+def test_callback_can_stop_with_a_numpy_boolean():
+    """A comparison of NumPy scalars is not the object True."""
+    calls = []
+    x0 = mp.Extended_Rosenbrock.startpoint(10)
+    res = l_bfgs_subspace(mp.Extended_Rosenbrock.f_grad, x0, args=(2,),
+                          callback=lambda x: calls.append(1) or np.float64(len(calls)) >= 2)
+    assert res.message == "STOPPED BY CALLBACK" and res.nit == 2
+
+
+def test_callback_stop_reports_max_grad_of_the_returned_point():
+    y = np.linspace(-1.0, 2.0, 50)
+    w = np.logspace(0, 2, 50)
+    res = l_bfgs_subspace(_weighted_quadratic(y, w), np.full(50, 0.5), bounds_lo=0.0, bounds_hi=1.0,
+                          callback=lambda x: True)
+    gradient = w * (res.x - y)
+    pinned = ((res.x <= 0.0) & (gradient >= 0)) | ((res.x >= 1.0) & (gradient <= 0))
+    assert res.nit == 1 and res.max_grad == pytest.approx(np.abs(gradient[~pinned]).max())
 
 
 def test_maxiter_reported_as_failure():

@@ -90,6 +90,11 @@ MPI: ``x``, the gradient, the bounds and ``linear_constraint.a`` are local
 slices; scalars (energy, tolerances, multipliers) are global; every reduction
 goes through ``pnp``.
 
+Arrays: the iteration runs in the array namespace and on the device of ``x0``
+(NumPy, CuPy, ...). The iterate, the gradient, the bounds, the masks and the
+curvature pairs stay there, ``fun`` gets and returns such arrays, and only
+reduced scalars reach the host.
+
 References
 ----------
 W. W. Hager and H. Zhang, SIAM J. Optim. 16, 170 (2005): approximate Wolfe
@@ -102,6 +107,8 @@ import logging
 import math
 
 import numpy as np
+from array_api_compat import array_namespace
+from array_api_compat import device as array_device
 
 from ..Tools import Reduction
 from ..Tools.Reduction import same_reduction_group
@@ -151,21 +158,23 @@ def l_bfgs_subspace(
         finite, e.g. ``inf`` for an inadmissible state, is never accepted: the
         line search shortens the step instead. The (projected) initial guess
         must have a finite energy.
-    x0 : ndarray
-        Initial guess. It is projected onto the feasible set first.
+    x0 : array
+        Initial guess, an array of any array-API namespace (NumPy, CuPy, ...).
+        It is projected onto the feasible set first.
     args : tuple, optional
         Extra arguments for ``fun`` and ``jac``.
     jac : None, bool or callable, optional
         See ``fun``.
-    bounds_lo, bounds_hi : float or ndarray, optional
+    bounds_lo, bounds_hi : float or array, optional
         Box bounds; ``None`` means unbounded on that side.
-    zero_mask : ndarray of bool, optional
+    zero_mask : array of bool, optional
         Unknowns pinned to ``x = 0`` (e.g. contact nodes), the local slice. They
         are treated as the bounds ``0 <= x <= 0``: pinned in every iteration,
         and left out of the projection onto the equality.
     linear_constraint : LinearConstraint, optional
         The equality ``<a, x> = target``; ``None`` for a pure box constraint.
-        Its reduction must cover the same ranks as ``comm``.
+        Its weights ``a`` must be in the namespace and on the device of
+        ``x0``, and its reduction must cover the same ranks as ``comm``.
     gtol : float, optional
         Stop when the infinity norm of the free KKT residual is below
         ``gtol``. Default 1e-5.
@@ -218,21 +227,25 @@ def l_bfgs_subspace(
     if comm is not None and pnp is not None:
         raise ValueError("Pass either comm or pnp, not both.")
     if pnp is None:
+        # Reduction also reduces arrays of other namespaces, on their device
         pnp = Reduction(comm)
 
-    shape = np.shape(x0)
-    fun_grad = _objective(fun, jac, args, shape)
-    x = np.array(x0, dtype=float).ravel()
+    if not hasattr(x0, "shape"):
+        x0 = np.asarray(x0, dtype=float)
+    xp = array_namespace(x0)
+    shape = tuple(x0.shape)
+    fun_grad = _objective(fun, jac, args, shape, xp)
+    x = xp.reshape(xp.asarray(x0, dtype=xp.float64, copy=True), (-1,))
     lo = _bound(bounds_lo, -np.inf, x)
     hi = _bound(bounds_hi, np.inf, x)
     if zero_mask is not None:
         # Entries pinned to zero are the bounds 0 <= x <= 0: always pinned,
         # and fixed in the projection, so their weights in <a, x> do not matter
-        zero = np.asarray(zero_mask, dtype=bool).ravel()
-        lo = np.where(zero, 0.0, lo)
-        hi = np.where(zero, 0.0, hi)
+        zero = xp.astype(xp.reshape(xp.asarray(zero_mask, device=array_device(x)), (-1,)), xp.bool)
+        lo = xp.where(zero, 0.0, lo)
+        hi = xp.where(zero, 0.0, hi)
     a = None if linear_constraint is None else _constraint_weights(linear_constraint, x, pnp)
-    precond_flat = None if precond is None else _flat_operator(precond, shape)
+    precond_flat = None if precond is None else _flat_operator(precond, shape, xp)
 
     def project_trial(y, moving):
         """
@@ -245,16 +258,16 @@ def l_bfgs_subspace(
         ones as well would pull entries off their bounds, and the next
         iteration would push them back.
         """
-        y_box = np.clip(y, lo, hi)
+        y_box = xp.clip(y, lo, hi)
         if linear_constraint is None or _count(y_box != y, pnp) == 0:
             return y_box
-        lo_y, hi_y = np.where(moving, lo, x), np.where(moving, hi, x)
-        return np.asarray(linear_constraint.project(y_box, lo=lo_y, hi=hi_y)).ravel()
+        lo_y, hi_y = xp.where(moving, lo, x), xp.where(moving, hi, x)
+        return xp.reshape(linear_constraint.project(y_box, lo=lo_y, hi=hi_y), (-1,))
 
     # Feasible start: the box, and the equality if there is one
-    x = np.clip(x, lo, hi)
+    x = xp.clip(x, lo, hi)
     if linear_constraint is not None:
-        x = np.asarray(linear_constraint.project(x, lo=lo, hi=hi)).ravel()
+        x = xp.reshape(linear_constraint.project(x, lo=lo, hi=hi), (-1,))
     phi, grad = fun_grad(x)
     nfev = 1
     if not math.isfinite(phi):
@@ -271,9 +284,7 @@ def l_bfgs_subspace(
         # ------------------------------------------------------------------
         # 1. Free set and free KKT residual at the current iterate.
         # ------------------------------------------------------------------
-        free = _free_set(x, grad, lo, hi, a, pnp)
-        r, mu = _free_residual(grad, free, a, pnp)
-        r_norm = float(pnp.max(np.abs(r)))
+        free, r, mu, r_norm = _free_set_and_residual(x, grad, lo, hi, a, gtol, pnp)
 
         if disp and _is_root(comm):
             alpha_str = "-" if alpha is None else f"{alpha:.2e}"
@@ -334,19 +345,18 @@ def l_bfgs_subspace(
         #    quadratic, possible in general).
         # ------------------------------------------------------------------
         message = None
-        if xtol > 0 and quasi_newton_step and float(pnp.max(np.abs(x_new - x))) < xtol:
+        if xtol > 0 and quasi_newton_step and float(pnp.max(xp.abs(x_new - x))) < xtol:
             message = "CONVERGENCE: NORM_OF_VARIABLE_STEP_<=_XTOL"
         elif ftol > 0 and abs(phi_new - phi) < ftol * max(1.0, abs(phi_new), abs(phi)):
             message = "CONVERGENCE: REL_REDUCTION_OF_F_<=_FTOL"
         history.add(x_new - x, grad_new - grad, maxcor)
         x, phi, grad = x_new, phi_new, grad_new
 
-        if callback is not None and callback(x.reshape(shape)) is True:
-            return _result(True, x, phi, grad, iteration + 1, nfev, r_norm, shape,
-                           "STOPPED BY CALLBACK")
+        if callback is not None and _stop_requested(callback(xp.reshape(x, shape))):
+            message = "STOPPED BY CALLBACK"
         if message is not None:
-            free = _free_set(x, grad, lo, hi, a, pnp)
-            r_norm = float(pnp.max(np.abs(_free_residual(grad, free, a, pnp)[0])))
+            # max_grad of the point that is returned
+            r_norm = _free_set_and_residual(x, grad, lo, hi, a, gtol, pnp)[3]
             return _result(True, x, phi, grad, iteration + 1, nfev, r_norm, shape, message)
 
     return _result(False, x, phi, grad, maxiter, nfev, r_norm, shape,
@@ -357,49 +367,133 @@ def l_bfgs_subspace(
 # Free set and residual
 # ---------------------------------------------------------------------------
 
-def _multiplier(grad, mask, a, pnp):
+def _stop_requested(answer):
+    """True if a callback returned True, as a ``bool`` or a NumPy boolean (the
+    result of a comparison of NumPy scalars); any other value, ``None``
+    included, lets the run continue."""
+    return isinstance(answer, (bool, np.bool_)) and bool(answer)
+
+
+def _multiplier(grad, mask, a, pnp, default=0.0):
     """
     Multiplier of the equality ``<a, x> = target``: the ``a``-weighted mean
-    of the gradient over ``mask``. Zero without a constraint or if ``mask``
-    holds no unknown with a nonzero weight.
+    of the gradient over ``mask``. Zero without a constraint, and ``default``
+    if ``mask`` holds no unknown with a nonzero weight.
     """
     if a is None:
         return 0.0
-    den = float(pnp.sum(np.where(mask, a * a, 0.0)))
+    xp = array_namespace(grad)
+    den = float(pnp.sum(xp.where(mask, a * a, 0.0)))
     if den == 0.0:
-        return 0.0
-    return float(pnp.sum(np.where(mask, a * grad, 0.0))) / den
+        return default
+    return float(pnp.sum(xp.where(mask, a * grad, 0.0))) / den
 
 
-def _free_set(x, grad, lo, hi, a, pnp):
+def _pushed_into_box(r, at_lo, at_hi):
+    """Mask of the unknowns that the projected gradient ``r`` does not pin:
+    those inside the box, and those on a bound that ``r`` pushes off it."""
+    return ~((at_lo & (r >= 0)) | (at_hi & (r <= 0)))
+
+
+def _multiplier_on_bounds(grad, at_lo, at_hi, a, pnp):
     """
-    Boolean mask of the unknowns that may move.
+    Multiplier of the equality when no unknown with a weight is strictly
+    inside the box, so that none of them defines it.
+
+    An unknown on a bound is stationary for the multiplier ``mu`` if
+    ``grad - mu a`` does not push it into the box. With ``V(mu)`` the unknowns
+    for which it does, ``Phi(mu) = sum_V a (grad - mu a)`` is continuous,
+    piecewise linear and decreasing in ``mu``. Where it vanishes, either ``V``
+    is empty and the point is stationary for ``mu``, or the unknowns pushed in
+    from the two sides balance and ``mu`` is their own multiplier: they are
+    the ones to release. Safeguarded Newton steps find the root; each costs
+    two global sums.
+    """
+    xp = array_namespace(grad)
+    weight = float(pnp.sum(a * a))
+    if weight == 0.0:
+        return 0.0
+    mu = float(pnp.sum(a * grad)) / weight
+    mu_lo, mu_hi = -math.inf, math.inf
+    for _ in range(100):
+        r = grad - mu * a
+        pushed = _pushed_into_box(r, at_lo, at_hi)
+        den = float(pnp.sum(xp.where(pushed, a * a, 0.0)))
+        if den == 0.0:
+            return mu  # nothing is pushed into the box
+        phi = float(pnp.sum(xp.where(pushed, a * r, 0.0)))
+        if phi > 0.0:
+            mu_lo = mu
+        elif phi < 0.0:
+            mu_hi = mu
+        else:
+            return mu
+        # the Newton step is the multiplier of the unknowns in V
+        mu_new = mu + phi / den
+        if not mu_lo < mu_new < mu_hi:
+            mu_new = 0.5 * (mu_lo + mu_hi)
+        if mu_new == mu or not math.isfinite(mu_new):
+            return mu
+        mu = mu_new
+    return mu
+
+
+def _free_set_and_residual(x, grad, lo, hi, a, gtol, pnp):
+    """
+    The unknowns that may move, and the projected gradient on them.
 
     An unknown is pinned if it sits on a bound and the projected gradient
     pushes it further into that bound. Every other unknown is free, including
     unknowns on a bound whose projected gradient points back into the box:
     these are released. With an equality constraint the projected gradient is
-    ``grad - mu a``, with ``mu`` from the unknowns strictly inside the box.
+    ``grad - mu a``. The multiplier ``mu`` that decides on the pinned
+    unknowns comes from the unknowns strictly inside the box or, if none of
+    them has a weight, from those on the bounds
+    (:func:`_multiplier_on_bounds`).
+
+    The residual takes its multiplier from the free set. Where it vanishes
+    (to ``gtol``), that multiplier decides on the pinned unknowns once more:
+    one that it pushes into the box by more than ``gtol`` is not stationary
+    and is released.
+
+    Returns ``(free, r, mu, r_norm)``: the mask, the projected gradient
+    (zero on the pinned unknowns), its multiplier and its largest absolute
+    entry.
     """
+    xp = array_namespace(grad)
     at_lo = x <= lo
     at_hi = x >= hi
-    mu = _multiplier(grad, ~(at_lo | at_hi), a, pnp)
-    r = grad if a is None else grad - mu * a
-    pinned = (at_lo & (r >= 0)) | (at_hi & (r <= 0))
-    return ~pinned
+    mu = _multiplier(grad, ~(at_lo | at_hi), a, pnp, default=None)
+    if mu is None:
+        mu = _multiplier_on_bounds(grad, at_lo, at_hi, a, pnp)
+    free = _pushed_into_box(grad if a is None else grad - mu * a, at_lo, at_hi)
+    while True:
+        # Without a free unknown that has a weight, the multiplier that chose
+        # the free set stands
+        r, mu = _free_residual(grad, free, a, pnp, default=mu)
+        r_norm = float(pnp.max(xp.abs(r)))
+        if a is None or r_norm > gtol:
+            return free, r, mu, r_norm
+        r_all = grad - mu * a
+        released = ~free & _pushed_into_box(r_all, at_lo, at_hi)
+        if float(pnp.max(xp.where(released, xp.abs(r_all), 0.0))) <= gtol:
+            return free, r, mu, r_norm
+        free = free | released
 
 
-def _free_residual(grad, free, a, pnp):
+def _free_residual(grad, free, a, pnp, default=0.0):
     """Projected gradient on the free unknowns (zero on the pinned ones), and
-    the multiplier ``mu`` of the equality it is projected with."""
-    mu = _multiplier(grad, free, a, pnp)
+    the multiplier ``mu`` of the equality it is projected with (``default``
+    if no free unknown has a weight)."""
+    mu = _multiplier(grad, free, a, pnp, default=default)
     r = grad if a is None else grad - mu * a
-    return np.where(free, r, 0.0), mu
+    return array_namespace(grad).where(free, r, 0.0), mu
 
 
 def _count(mask, pnp):
     """Global number of ``True`` entries of a boolean mask."""
-    return int(pnp.sum(np.count_nonzero(mask)))
+    xp = array_namespace(mask)
+    return int(pnp.sum(xp.astype(mask, xp.float64)))
 
 
 # ---------------------------------------------------------------------------
@@ -415,9 +509,10 @@ def _positive_curvature(s, y, pnp):
 def _free_curvature(s, y, free, pnp):
     """``(<s, y>, <y, y>)`` over the free entries, or ``None`` if the free part
     of the pair has no clearly positive curvature. Only temporary arrays."""
-    sy = float(pnp.sum(np.where(free, s * y, 0.0)))
-    ss = float(pnp.sum(np.where(free, s * s, 0.0)))
-    yy = float(pnp.sum(np.where(free, y * y, 0.0)))
+    xp = array_namespace(s)
+    sy = float(pnp.sum(xp.where(free, s * y, 0.0)))
+    ss = float(pnp.sum(xp.where(free, s * s, 0.0)))
+    yy = float(pnp.sum(xp.where(free, y * y, 0.0)))
     if sy <= 1e-12 * math.sqrt(ss * yy):
         return None
     return sy, yy
@@ -460,12 +555,13 @@ class _History:
         change of the bound's multiplier (e.g. a contact pressure), which says
         nothing about the curvature the step sees.
         """
+        xp = array_namespace(free)
         for s, y in zip(self.s, self.y):
             curvature = _free_curvature(s, y, free, self.pnp)
             if curvature is not None:
                 if self.precond is None:
                     return curvature[0] / curvature[1]
-                y_free = np.where(free, y, 0.0)
+                y_free = xp.where(free, y, 0.0)
                 H0_y = _masked_operator(self.precond, free)(y_free)
                 return curvature[0] / float(self.pnp.sum(y_free * H0_y))
         return None
@@ -487,7 +583,8 @@ def _two_loop_free(q, free, history, gamma, pnp):
     stored pairs need no masking; masked copies of the pairs are never kept,
     so the recursion needs no memory beyond a few temporary arrays.
     """
-    q = np.where(free, q, 0.0)
+    xp = array_namespace(q)
+    q = xp.where(free, q, 0.0)
     used = []  # (index, rho, alpha) of the pairs used, newest first
     for k, (s, y) in enumerate(zip(history.s, history.y)):
         curvature = _free_curvature(s, y, free, pnp)
@@ -498,7 +595,7 @@ def _two_loop_free(q, free, history, gamma, pnp):
             gamma = sy / yy  # from the newest usable pair
         rho = 1.0 / sy
         alpha = rho * float(pnp.sum(s * q))
-        q = q - alpha * np.where(free, y, 0.0)
+        q = q - alpha * xp.where(free, y, 0.0)
         used.append((k, rho, alpha))
     if history.precond is not None:
         q = _masked_operator(history.precond, free)(q)
@@ -506,7 +603,7 @@ def _two_loop_free(q, free, history, gamma, pnp):
         q = gamma * q
     for k, rho, alpha in reversed(used):
         beta = rho * float(pnp.sum(history.y[k] * q))
-        q = q + (alpha - beta) * np.where(free, history.s[k], 0.0)
+        q = q + (alpha - beta) * xp.where(free, history.s[k], 0.0)
     return -q
 
 
@@ -527,13 +624,14 @@ def _tangent(d, free, a, pnp, precond=None):
     """
     if a is None:
         return d
-    a_free = np.where(free, a, 0.0)
+    xp = array_namespace(d)
+    a_free = xp.where(free, a, 0.0)
     shift = a_free if precond is None else _masked_operator(precond, free)(a_free)
     den = float(pnp.sum(a_free * shift))
     if den <= 0.0 and precond is not None:
         return _tangent(d, free, a, pnp)
     if den == 0.0:
-        return np.zeros_like(d)
+        return d  # no free unknown has a weight: tangent as it is
     return d - (float(pnp.sum(a_free * d)) / den) * shift
 
 
@@ -573,13 +671,14 @@ def _search_direction(x, grad, free, r, lo, hi, a, history, pnp):
     is zero on pinned unknowns and tangent to ``a``, the slope equals that of
     the projected gradient on the unknowns it moves.
     """
+    xp = array_namespace(x)
     # With a preconditioner, the scaling of the initial inverse Hessian is
     # taken from the free set before any entry is blocked: one application of
     # the preconditioner per direction. Without one, the two-loop recursion
     # takes it from the pair it uses anyway.
     gamma = None if history.precond is None else history.initial_scaling(free)
     d = _two_loop_free(r, free, history, gamma, pnp)
-    d = np.where(free, _tangent(d, free, a, pnp, history.precond), 0.0)
+    d = xp.where(free, _tangent(d, free, a, pnp, history.precond), 0.0)
     zeroed = False
     while True:
         blocked = _blocked(x, d, free, lo, hi)
@@ -587,7 +686,7 @@ def _search_direction(x, grad, free, r, lo, hi, a, history, pnp):
             break
         zeroed = True
         free = free & ~blocked
-        d = np.where(free, _tangent(np.where(free, d, 0.0), free, a, pnp), 0.0)
+        d = xp.where(free, _tangent(xp.where(free, d, 0.0), free, a, pnp), 0.0)
     slope = float(pnp.sum(grad * d))
     if slope < 0 or not zeroed:
         return d, free, slope
@@ -596,7 +695,7 @@ def _search_direction(x, grad, free, r, lo, hi, a, history, pnp):
     while True:
         r = _free_residual(grad, free, a, pnp)[0]
         d = _two_loop_free(r, free, history, gamma, pnp)
-        d = np.where(free, _tangent(d, free, a, pnp, history.precond), 0.0)
+        d = xp.where(free, _tangent(d, free, a, pnp, history.precond), 0.0)
         blocked = _blocked(x, d, free, lo, hi)
         if _count(blocked, pnp) == 0:
             return d, free, float(pnp.sum(grad * d))
@@ -611,8 +710,10 @@ def _blocked(x, d, free, lo, hi):
 def _masked_operator(operator, mask):
     """``v -> P M P v`` with ``P`` the 0/1 mask: the preconditioner acting on
     the free unknowns only."""
+    xp = array_namespace(mask)
+
     def masked(v):
-        return np.where(mask, operator(np.where(mask, v, 0.0)), 0.0)
+        return xp.where(mask, operator(xp.where(mask, v, 0.0)), 0.0)
 
     return masked
 
@@ -695,52 +796,60 @@ def _line_search(fun_grad, x, phi, grad, d, alpha_init, project, a, mu, c1, max_
 # Small helpers
 # ---------------------------------------------------------------------------
 
-def _objective(fun, jac, args, shape):
+def _objective(fun, jac, args, shape, xp):
     """Wrap ``fun`` and ``jac`` into ``x (flat) -> (energy, gradient (flat))``;
     ``fun`` and ``jac`` see ``x`` in the caller's shape."""
     def flat(g):
-        return np.asarray(g, dtype=float).ravel()
+        return xp.reshape(xp.asarray(g), (-1,))
 
     if jac is None or jac is True:
         def fun_grad(x):
-            phi, g = fun(x.reshape(shape), *args)
+            phi, g = fun(xp.reshape(x, shape), *args)
             return float(phi), flat(g)
     elif callable(jac):
         def fun_grad(x):
-            xr = x.reshape(shape)
+            xr = xp.reshape(x, shape)
             return float(fun(xr, *args)), flat(jac(xr, *args))
     else:
         raise NotImplementedError("Numerical evaluation of the gradient is not implemented")
     return fun_grad
 
 
-def _flat_operator(operator, shape):
+def _flat_operator(operator, shape, xp):
     """Wrap ``operator`` (acting on arrays of the caller's ``shape``) into an
     operator on flat arrays."""
     def flat(v):
-        return np.asarray(operator(v.reshape(shape)), dtype=float).ravel()
+        return xp.reshape(xp.asarray(operator(xp.reshape(v, shape))), (-1,))
 
     return flat
 
 
 def _bound(value, default, x):
-    """Bound as a flat float array of the length of ``x``; ``None`` becomes
-    ``default``."""
-    bound = np.asarray(default if value is None else value, dtype=float)
+    """Bound as a flat float64 array like ``x`` (same namespace, device and
+    length); ``None`` becomes ``default``."""
+    xp = array_namespace(x)
+    bound = xp.asarray(default if value is None else value, dtype=xp.float64, device=array_device(x))
     if bound.ndim > 0:
-        bound = bound.ravel()
-    return np.broadcast_to(bound, x.shape).copy()
+        bound = xp.reshape(bound, (-1,))
+    return xp.asarray(xp.broadcast_to(bound, x.shape), copy=True)
 
 
 def _constraint_weights(linear_constraint, x, pnp):
-    """The weights of the equality, after checking that they match ``x`` and
-    that the constraint reduces over the same ranks as the solver."""
+    """The weights of the equality, after checking that they live with ``x``
+    and that the constraint reduces over the same ranks as the solver."""
     if not same_reduction_group(linear_constraint.pnp, pnp):
         raise ValueError(
             "The LinearConstraint's reduction does not reduce over the same MPI ranks as "
             "l_bfgs_subspace. Build the constraint with the same communicator, e.g. "
             "LinearConstraint(a, target, pnp=Reduction(comm)).")
     a = linear_constraint.a
+    try:
+        same_namespace = array_namespace(a, x) is array_namespace(x)
+    except TypeError:
+        same_namespace = False
+    if not same_namespace or array_device(a) != array_device(x):
+        raise ValueError("linear_constraint.a must be an array of the namespace and on the "
+                         "device of x0")
     if a.shape != x.shape:
         raise ValueError(f"linear_constraint.a has shape {a.shape}, x0 has {x.shape} entries")
     return a
@@ -748,11 +857,12 @@ def _constraint_weights(linear_constraint, x, pnp):
 
 def _result(success, x, phi, grad, nit, nfev, r_norm, shape, message):
     """OptimizeResult in the caller's array shape."""
+    xp = array_namespace(x)
     return OptimizeResult({
         "success": bool(success),
-        "x": x.reshape(shape),
+        "x": xp.reshape(x, shape),
         "fun": phi,
-        "jac": grad.reshape(shape),
+        "jac": xp.reshape(grad, shape),
         "nit": int(nit),
         "nfev": int(nfev),
         "message": message,
