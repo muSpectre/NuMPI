@@ -2,7 +2,7 @@
 
 ```python
 from NuMPI.Optimization import (
-    l_bfgs, l_bfgs_bounded, l_bfgs_projected, l_bfgs_subspace, tr_newton_bounded,
+    l_bfgs, l_bfgs_subspace, tr_newton_bounded,
     constrained_conjugate_gradients, constrained_conjugate_gradients_with_restart,
     LinearConstraint,
 )
@@ -15,9 +15,9 @@ reduced over the communicator. Without a communicator they run serially.
 | Optimizer | Problem | Needs |
 |-----------|---------|-------|
 | `l_bfgs` | $\min f(x)$ | $f$, $\nabla f$ |
-| `l_bfgs_bounded` | $\min f(x)$ subject to $l \le x \le h$ | $f$, $\nabla f$ |
-| `l_bfgs_projected` | $\min f(x)$ subject to $\langle a, x\rangle = V^\star$ and $l \le x \le h$ | $f$, $\nabla f$ |
-| `l_bfgs_subspace` | $\min f(x)$ subject to $l \le x \le h$, optionally $\langle a, x\rangle = V^\star$; many active bounds | $f$, $\nabla f$ |
+| `l_bfgs_subspace` | $\min f(x)$ subject to $l \le x \le h$, optionally $\langle a, x\rangle = V^\star$ | $f$, $\nabla f$ |
+| `l_bfgs_bounded` | deprecated, calls `l_bfgs_subspace` | |
+| `l_bfgs_projected` | deprecated, calls `l_bfgs_subspace` with a `linear_constraint` | |
 | `tr_newton_bounded` | $\min f(x)$ subject to $l \le x \le h$ | $f$, $\nabla f$, Hessian products |
 | `constrained_conjugate_gradients` | quadratic $f$, $x \ge l$, optionally $\langle a, x\rangle = V^\star$ | $\nabla f$, Hessian products |
 | `constrained_conjugate_gradients_with_restart` | quadratic $f$, $x \ge l$, optionally a prescribed mean of $x$ | $\nabla f$, Hessian products |
@@ -55,7 +55,7 @@ User-supplied functions have to follow these rules:
 import numpy as np
 from NuMPI import MPI
 from NuMPI.Tools import Reduction
-from NuMPI.Optimization import l_bfgs_projected, LinearConstraint
+from NuMPI.Optimization import l_bfgs_subspace, LinearConstraint
 
 comm = MPI.COMM_WORLD
 pnp = Reduction(comm)
@@ -71,9 +71,10 @@ def fun(x):
     energy = pnp.sum(0.5 * np.sum((x - y_local) ** 2)).item()  # reduced
     return energy, x - y_local                                 # local gradient
 
-res = l_bfgs_projected(fun, np.full(n_local, 0.1), constraint, jac=True,
-                       bounds_lo=0.0, bounds_hi=1.0, comm=comm, gtol=1e-8)
-# res.x: local slice; res.fun, res.multiplier, res.max_grad: global
+res = l_bfgs_subspace(fun, np.full(n_local, 0.1), jac=True,
+                      linear_constraint=constraint, bounds_lo=0.0,
+                      bounds_hi=1.0, comm=comm, gtol=1e-8)
+# res.x: local slice; res.fun, res.max_grad: global
 ```
 
 Pass either a communicator (`comm`) or a reduction wrapper (`pnp`) to the
@@ -86,8 +87,7 @@ is a reference implementation of a distributed objective.
 
 The L-BFGS and trust-region solvers accept the objective in SciPy's forms:
 
-- `jac=True` (or `None` for `l_bfgs_bounded`, `l_bfgs_projected`,
-  `l_bfgs_subspace` and `tr_newton_bounded`): `fun(x, *args)` returns `(energy, gradient)`;
+- `jac=True` (or `None` for `l_bfgs_subspace` and `tr_newton_bounded`): `fun(x, *args)` returns `(energy, gradient)`;
 - `jac` callable: `fun(x, *args)` returns the energy and `jac(x, *args)` the
   gradient.
 
@@ -111,42 +111,6 @@ pairs kept, `maxls` the maximum number of line-search steps per iteration. With
 `store_iterates`, the result contains the iterates. The result additionally
 contains `fun`, `jac`, `max_grad` and `norm_grad`.
 
-## `l_bfgs_bounded`
-
-```python
-l_bfgs_bounded(fun, x0, args=(), jac=None, bounds_lo=None, bounds_hi=None,
-               zero_mask=None, gtol=1e-5, ftol=0.0, xtol=0.0, maxiter=500,
-               maxcor=10, c1=1e-4, max_halvings=40, comm=None, pnp=None,
-               callback=None, disp=False)
-```
-
-L-BFGS with box bounds, using the two-loop recursion and a projected Armijo
-backtracking line search. `bounds_lo` and `bounds_hi` are scalars or local
-arrays; `None` means unbounded. `zero_mask` pins entries to $x = 0$. It
-converges when the infinity norm of the gradient on the free (not
-bound-active) entries drops below `gtol`. If `callback(x)` returns `True`, the
-optimization stops and is reported as successful, which allows custom stopping
-criteria.
-
-## `l_bfgs_projected`
-
-```python
-l_bfgs_projected(fun, x0, linear_constraint, args=(), jac=None,
-                 bounds_lo=None, bounds_hi=None, zero_mask=None, gtol=1e-5,
-                 ftol=0.0, xtol=0.0, maxiter=500, maxcor=10, c1=1e-4,
-                 max_halvings=40, comm=None, pnp=None, callback=None,
-                 disp=False)
-```
-
-L-BFGS on the set
-$F = \{x : \langle a, x\rangle = V^\star,\ l \le x \le h,\ x_{\text{zero\_mask}} = 0\}$,
-with the constraint given as a [`LinearConstraint`](#linearconstraint). Search
-directions are projected onto the tangent of the constraint and the iterates
-back onto $F$. It converges when the infinity norm of the projected gradient
-drops below `gtol`, or when the largest change of an entry of $x$ drops below
-`xtol`. The result contains the Lagrange multiplier of the constraint,
-`multiplier`.
-
 ## `l_bfgs_subspace`
 
 ```python
@@ -160,12 +124,14 @@ L-BFGS with box bounds and, optionally, one [`LinearConstraint`](#linearconstrai
 for problems where many entries of $x$ sit on a bound at the solution and the
 set of those entries keeps changing during the iteration: the pressure or the
 gap in contact mechanics, or a density between 0 and 1 under a volume
-constraint. `l_bfgs_bounded` and `l_bfgs_projected` can stall on such
-problems: they compute the direction for all entries, clip the trial point,
-and test the Armijo condition against the decrease predicted for the unclipped
-step, so the line search keeps halving; and their curvature pairs are
+constraint. The former `l_bfgs_bounded` and `l_bfgs_projected` stalled on such
+problems: they computed the direction for all entries, clipped the trial point,
+and tested the Armijo condition against the decrease predicted for the
+unclipped step, so the line search kept halving; and their curvature pairs were
 differences of masked gradients, which jump whenever an entry changes status.
-`l_bfgs_subspace` instead
+Both names remain as deprecated wrappers that call `l_bfgs_subspace` (the
+result of `l_bfgs_projected` still contains `multiplier`). `l_bfgs_subspace`
+instead
 
 - sets the search direction to zero on *pinned* entries (on a bound, with the
   projected gradient pushing into it) and applies the two-loop recursion to the
@@ -224,7 +190,7 @@ Bound-constrained trust-region Newton method with a truncated
 (Steihaug–Toint) conjugate-gradient solver on the free entries. It needs only
 products of a model Hessian $B$ with a vector, `hessp(x, v, *args)`; $B$ must
 be symmetric and bounded but may be approximate. Convergence is measured as
-for `l_bfgs_bounded`.
+for `l_bfgs_subspace`.
 
 - `delta0` and `delta_max` are the initial and maximum trust-region radius per
   degree of freedom; the Euclidean radius is `delta * sqrt(N)` for $N$ global
