@@ -118,6 +118,25 @@ def test_box_and_equality_matches_projection(be):
     np.testing.assert_allclose(be.to_numpy(res.x), expected, atol=1e-10)
 
 
+def test_minimiser_without_an_unknown_inside_the_box(be):
+    """min c.x with sum(x) = 10 in [0, 1]^40, from a vertex that is not the
+    minimiser: the multiplier comes from the unknowns on the bounds."""
+    cost = be.asarray(np.arange(1.0, 41.0))
+    pnp = Reduction()
+
+    def fun_grad(x):
+        be.check(x)
+        return float(pnp.sum(cost * x)), cost
+
+    minimiser = np.where(np.arange(40) < 10, 1.0, 0.0)
+    constraint = LinearConstraint(be.asarray(np.ones(40)), 10.0)
+    res = l_bfgs_subspace(fun_grad, be.asarray(minimiser[::-1].copy()), bounds_lo=0.0, bounds_hi=1.0,
+                          linear_constraint=constraint)
+    assert res.success, res.message
+    be.check(res.x)
+    np.testing.assert_allclose(be.to_numpy(res.x), minimiser, atol=1e-12)
+
+
 def test_rosenbrock_upper_bound(be):
     x0 = np.tile([-1.2, 1.0], 20)
     res = l_bfgs_subspace(_rosenbrock(be), be.asarray(x0), bounds_hi=0.5, gtol=1e-9, maxiter=5000)
