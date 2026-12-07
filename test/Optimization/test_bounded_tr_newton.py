@@ -5,6 +5,7 @@
 #
 
 import numpy as np
+import pytest
 
 from NuMPI.Optimization import l_bfgs_subspace, tr_newton_bounded
 from NuMPI.Testing.Assertions import assert_all_allclose, parallel_assert
@@ -340,6 +341,113 @@ def test_callback_and_histories():
     assert len(iterates) >= 1
     assert len(res.delta_history) == len(res.rho_history)
     assert res.nb_hessp > 0
+
+
+@pytest.mark.parametrize("stop", [True, np.True_])
+def test_callback_can_stop(stop):
+    """Returning True, also as a NumPy boolean, stops the run; max_grad is
+    that of the returned point."""
+    rng = np.random.default_rng(2)
+    y, w = rng.normal(size=60), 10.0 ** rng.uniform(-2, 0, 60)
+    fun_grad, hessp = _quad(y, w)
+    calls = []
+
+    def callback(x):
+        calls.append(x.copy())
+        return stop if len(calls) == 2 else None
+
+    res = tr_newton_bounded(fun_grad, np.zeros(60), hessp, bounds_lo=-0.5, bounds_hi=0.5,
+                            delta0=1e-2, gtol=1e-12, callback=callback)
+    assert res.success and res.message == "STOPPED BY CALLBACK"
+    assert len(calls) == 2
+    np.testing.assert_array_equal(res.x, calls[-1])
+    gradient = w * (res.x - y)
+    pinned = ((res.x <= -0.5) & (gradient >= 0)) | ((res.x >= 0.5) & (gradient <= 0))
+    assert res.max_grad == pytest.approx(np.abs(gradient[~pinned]).max())
+
+
+def test_step_inside_the_box_costs_no_hessian_product():
+    """Without bounds no step is clipped, so with one product per subproblem
+    there is one product per iteration. (x + s) - x is not s in floating
+    point, so comparing the steps took every trial point for a clipped one
+    and spent a second product on it."""
+    rng = np.random.default_rng(3)
+    y, w = rng.normal(size=80), 10.0 ** rng.uniform(-3, 0, 80)
+    fun_grad, hessp = _quad(y, w)
+    res = tr_newton_bounded(fun_grad, np.zeros(80), hessp, gtol=1e-14, inner_maxiter=1, maxiter=25)
+    assert res.nit == 25
+    assert res.nb_hessp == len(res.delta_history) == 25
+
+
+@pytest.mark.parametrize("when", ["always", "once"])
+def test_non_finite_hessian_product_ends_the_run(when):
+    """NaN from hessp: no test of the subproblem is true for it, which ran
+    it to its last iteration, on every outer iteration."""
+    fun_grad, _ = _quad(np.full(50, 0.2))
+    calls = []
+
+    def hessp(x, v):
+        calls.append(None)
+        return np.full_like(v, np.nan) if when == "always" or len(calls) == 1 else v
+
+    res = tr_newton_bounded(fun_grad, np.full(50, 0.5), hessp, bounds_lo=0.0, bounds_hi=1.0, maxiter=7)
+    assert not res.success and "Hessian-vector product is not finite" in res.message
+    assert len(calls) == 1 and res.nb_hessp == 1
+    assert np.all(np.isfinite(res.x))
+
+
+def test_non_finite_gradient_ends_the_run():
+    calls = []
+
+    def hessp(x, v):
+        calls.append(None)
+        return v
+
+    res = tr_newton_bounded(lambda x: (1.0, np.full_like(x, np.nan)), np.full(20, 0.5), hessp,
+                            bounds_lo=0.0, bounds_hi=1.0)
+    assert not res.success and "projected gradient is not finite" in res.message
+    assert not calls
+
+
+def test_non_finite_initial_energy_rejected():
+    fun_grad, hessp = _quad(np.zeros(5))
+    with pytest.raises(ValueError, match="must be finite"):
+        tr_newton_bounded(lambda x: (np.inf, x), np.ones(5), hessp)
+
+
+@pytest.mark.parametrize("inadmissible", [np.inf, np.nan, -np.inf])
+def test_inadmissible_trial_point_rejected(inadmissible):
+    """An objective that is not finite outside |x| < 1.5: such trial points
+    are rejected and the radius shrinks, also for nan and -inf."""
+    y = np.full(10, 1.2)
+
+    def fun_grad(x):
+        if np.any(np.abs(x) >= 1.5):
+            return inadmissible, np.zeros_like(x)
+        return 0.5 * float(np.sum((x - y) ** 2)), x - y
+
+    res = tr_newton_bounded(fun_grad, np.zeros(10), lambda x, v: 0.01 * v, delta0=10.0, gtol=1e-8,
+                            maxiter=500)
+    assert res.success, res.message
+    np.testing.assert_allclose(res.x, y, atol=1e-6)
+
+
+def test_unknowns_as_small_as_round_off_are_not_on_the_bound():
+    """An unknown is on a bound where it equals it. Within an absolute
+    distance of 1e-12, a problem in units that make its unknowns that small
+    was converged wherever it started."""
+    fun_grad = (lambda x: (0.5e24 * float(np.sum((x - 3e-13) ** 2)), 1e24 * (x - 3e-13)))
+    res = tr_newton_bounded(fun_grad, np.full(4, 1e-12), lambda x, v: 1e24 * v, bounds_lo=0.0,
+                            bounds_hi=1.0, delta0=1e-12, gtol=1e-3)
+    assert res.success and res.nit > 0, res.message
+    np.testing.assert_allclose(res.x, 3e-13, rtol=1e-9)
+
+
+def test_stationary_start_with_zero_tolerance():
+    """max_grad == gtol == 0 is convergence."""
+    fun_grad, hessp = _quad(np.full(10, 0.2))
+    res = tr_newton_bounded(fun_grad, np.full(10, 0.2), hessp, gtol=0.0)
+    assert res.success and res.nit == 0
 
 
 def test_converges_when_steps_stay_boundary_limited():
