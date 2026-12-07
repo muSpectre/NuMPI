@@ -75,7 +75,12 @@ def l_bfgs_projected(
       after the step that met the criterion, not the one before it.
     - A failed line search is reported with the message
       ``"LINE SEARCH FAILED"``, a direction that does not descend with
-      ``"NO DESCENT DIRECTION"``.
+      ``"NO DESCENT DIRECTION"``, a stop by the callback with
+      ``"STOPPED BY CALLBACK"``.
+    - ``gtol`` is met with ``<=``, and ``xtol`` is not tested on a step
+      without curvature pairs.
+    - A start with a non-finite energy raises ``ValueError``.
+    - The result has the number of evaluations ``nfev``.
     - The constraint's reduction must cover the same ranks as ``comm``.
     - ``multiplier`` in the result is taken over the unknowns strictly inside
       the box, as before.
@@ -127,11 +132,18 @@ def _multiplier(result, linear_constraint, bounds_lo, bounds_hi, zero_mask):
     strictly inside the box."""
     x = result.x
     xp = array_namespace(x)
+
+    def bound(value):
+        """A bound in the shape of ``x``: a scalar, or an array of the shape of
+        ``x0`` or flat, as the solver accepts it."""
+        value = xp.asarray(value, dtype=x.dtype, device=array_device(x))
+        return value if value.ndim == 0 else xp.reshape(value, x.shape)
+
     inside = xp.ones(x.shape, dtype=xp.bool)
     if zero_mask is not None:
         inside = inside & ~xp.reshape(xp.asarray(zero_mask, dtype=xp.bool, device=array_device(x)), x.shape)
     if bounds_lo is not None:
-        inside = inside & (x > xp.asarray(bounds_lo, dtype=x.dtype, device=array_device(x)))
+        inside = inside & (x > bound(bounds_lo))
     if bounds_hi is not None:
-        inside = inside & (x < xp.asarray(bounds_hi, dtype=x.dtype, device=array_device(x)))
+        inside = inside & (x < bound(bounds_hi))
     return linear_constraint.multiplier(result.jac, mask=inside)

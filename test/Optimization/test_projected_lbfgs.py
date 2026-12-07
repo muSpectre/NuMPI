@@ -430,3 +430,30 @@ def test_nd_x0_callback_receives_original_shape():
     )
     assert res.success, res.message
     assert seen and all(s == shape for s in seen)
+
+
+def test_nd_x0_with_flat_bounds():
+    """A start of several dimensions with bounds as flat arrays, which the
+    solver accepts: the multiplier of the result is computed for it too."""
+    rng = np.random.default_rng(4)
+    y = rng.normal(size=(6, 5))
+    lo, hi = np.zeros(30), np.ones(30)
+    res = l_bfgs_projected(lambda x: (0.5 * float(np.sum((x - y) ** 2)), x - y), np.full((6, 5), 0.5),
+                           LinearConstraint(np.ones(30), 12.0), bounds_lo=lo, bounds_hi=hi, gtol=1e-10)
+    assert res.success, res.message
+    assert res.x.shape == (6, 5)
+    expected = LinearConstraint(np.ones(30), 12.0).project(y.ravel(), lo=0.0, hi=1.0)
+    np.testing.assert_allclose(res.x.ravel(), expected, atol=1e-8)
+    inside = (res.x > 0) & (res.x < 1)
+    assert res.multiplier == pytest.approx(np.mean((res.x - y)[inside]))
+
+
+def test_vertex_start_is_left():
+    """From a vertex of the feasible set that is not the minimiser, as the
+    former implementation did."""
+    target = np.array([2.0, 2.0, 3.0, 3.0])
+    res = l_bfgs_projected(lambda x: (0.5 * float(np.sum((x - target) ** 2)), x - target),
+                           np.array([1.0, 1.0, 0.0, 0.0]), LinearConstraint(np.ones(4), 2.0),
+                           bounds_lo=0.0, bounds_hi=1.0)
+    assert res.success, res.message
+    np.testing.assert_allclose(res.x, [0.0, 0.0, 1.0, 1.0], atol=1e-8)
