@@ -109,13 +109,22 @@ class _HostScalars:
         return float(self._pnp.max(a))
 
 
+def _stop_requested(answer):
+    """True if a callback returned True, as a ``bool`` or a NumPy boolean (the
+    result of a comparison of NumPy scalars); any other value, ``None``
+    included, lets the run continue."""
+    return isinstance(answer, (bool, np.bool_)) and bool(answer)
+
+
 def _steihaug_cg(hessp_free, g_free, delta, tol, maxiter, pnp):
     """Steihaug-Toint truncated CG on ``min m(s) = gᵀs + ½ sᵀBs`` s.t.
     ``||s|| <= delta`` (Nocedal & Wright, Algorithm 7.2).
 
     ``hessp_free`` must map a free-subspace vector to ``B v`` masked to the
     free subspace. Returns ``(s, pred, on_boundary, status, nb_hessp)`` with
-    ``pred = m(0) - m(s) = -m(s) >= 0`` the predicted reduction.
+    ``pred = m(0) - m(s) = -m(s) >= 0`` the predicted reduction, or ``nan`` if
+    a Hessian-vector product is not finite (status ``"non-finite"``): no test
+    below is true for ``nan``, and the iteration would run to ``maxiter``.
 
     Three exits: residual tolerance (interior step), negative curvature or
     trust-region crossing (both: step to the boundary). For negative
@@ -144,6 +153,8 @@ def _steihaug_cg(hessp_free, g_free, delta, tol, maxiter, pnp):
         Bd = hessp_free(d)
         nb_hessp += 1
         dBd = pnp.sum(d * Bd)
+        if not math.isfinite(dBd):
+            return s, math.nan, False, "non-finite", nb_hessp
         sds = pnp.sum(s * s)
         sdd = pnp.sum(s * d)
         dds = pnp.sum(d * d)
@@ -282,7 +293,9 @@ def tr_newton_bounded(
         without either the run is serial. ``pnp.sum``/``pnp.max`` must
         accept arrays of the namespace of ``x0`` (:class:`Reduction` does).
     callback : callable, optional
-        ``callback(x)`` called after each *accepted* iterate.
+        ``callback(x)`` called after each *accepted* iterate. Returning
+        ``True`` (a ``bool`` or a NumPy boolean) stops the run, which counts
+        as a success with the message ``"STOPPED BY CALLBACK"``.
     disp : bool, optional
         Print a per-iteration diagnostic table.
 
@@ -292,7 +305,14 @@ def tr_newton_bounded(
         With ``x, fun, jac, nit, success, message, max_grad`` plus the
         trust-region diagnostics ``nb_hessp`` (total Hessian products),
         ``delta_history``, ``rho_history`` (per outer iteration; ``rho`` is
-        ``nan`` where the model predicted no reduction).
+        ``nan`` where the model predicted no reduction). A collapsed trust
+        region, ``maxiter``, and a gradient or Hessian-vector product that is
+        not finite are reported by ``success = False``.
+
+    Raises
+    ------
+    ValueError
+        If the energy at the (projected) initial guess is not finite.
 
     Notes
     -----
@@ -375,6 +395,9 @@ def tr_newton_bounded(
         inner_maxiter = n_global
 
     phi, grad = fun_grad(x)
+    if not math.isfinite(phi):
+        # Every trial point would be compared against this energy
+        raise ValueError(f"The energy at the (projected) initial guess is {phi}; it must be finite.")
 
     nb_hessp_total = 0
     # Projected-gradient norm at the first iterate, the reference of the
@@ -406,11 +429,16 @@ def tr_newton_bounded(
         )
         print("-" * 68)
 
+    def kkt_residual():
+        """Projected gradient at the current iterate, and its largest
+        absolute entry. An unknown is on a bound where it equals it: every
+        trial point is clipped, and an absolute distance would pin the
+        unknowns of a problem whose values are that small."""
+        r = _kkt_residual(grad, x, lo=bounds_lo, hi=bounds_hi, zero_mask=zero_mask, tol_box=0.0)
+        return r, red.max(xp.abs(r))
+
     for iteration in range(1, maxiter + 1):
-        r_free = _kkt_residual(
-            grad, x, lo=bounds_lo, hi=bounds_hi, zero_mask=zero_mask
-        )
-        r_norm = red.max(xp.abs(r_free))
+        r_free, r_norm = kkt_residual()
         # First-order optimality, tested unconditionally (Conn, Gould &
         # Toint, Alg. 6.1.1). The KKT residual is evaluated at the current
         # iterate and does not depend on the trust region, so a step that
@@ -419,13 +447,19 @@ def tr_newton_bounded(
         # every step runs to the boundary however small the gradient, and
         # gating this test on an interior step would leave such a run unable
         # to stop at all. See test_converges_when_steps_stay_boundary_limited.
-        if r_norm < gtol:
+        if r_norm <= gtol:
             return _finish(
                 True, iteration - 1, r_norm,
                 "CONVERGENCE: NORM_OF_PROJECTED_GRADIENT_<=_GTOL",
             )
+        if not math.isfinite(r_norm):
+            # The subproblem would run to inner_maxiter on nan
+            return _finish(
+                False, iteration - 1, r_norm,
+                "NO CONVERGENCE: the projected gradient is not finite",
+            )
 
-        free = _free_mask(grad, x, bounds_lo, bounds_hi, zero_mask)
+        free = _free_mask(grad, x, bounds_lo, bounds_hi, zero_mask, tol_box=0.0)
 
         # The forcing sequence on the *relative* projected gradient: on
         # ||g|| itself it would depend on the units of the objective -- for
@@ -444,6 +478,9 @@ def tr_newton_bounded(
             hessp_free, r_free, delta, tol_k, inner_maxiter, red
         )
         nb_hessp_total += nb_hessp
+        non_finite_hessp = "NO CONVERGENCE: the Hessian-vector product is not finite"
+        if not math.isfinite(pred):
+            return _finish(False, iteration - 1, r_norm, non_finite_hessp)
 
         if pred <= 0.0:
             # The model predicts no reduction (numerically degenerate
@@ -458,16 +495,22 @@ def tr_newton_bounded(
                 )
             continue
 
-        x_try = project(x + s)
+        x_unclipped = x + s
+        x_try = project(x_unclipped)
         # Projection may clip the step at the box; the model reduction must
-        # be measured for the step actually taken.
-        s_eff = x_try - x
-        if red.max(xp.abs(s_eff - s)) > 0.0:
+        # be measured for the step actually taken. The trial point differs
+        # from x + s only where it was clipped, and there exactly;
+        # (x + s) - x is not s in floating point, so comparing the steps
+        # would take every trial point for a clipped one.
+        if red.max(xp.abs(x_try - x_unclipped)) > 0.0:
+            s_eff = x_try - x
             Bs = hessp_free(s_eff)
             nb_hessp_total += 1
             pred = -(
                 red.sum(r_free * s_eff) + 0.5 * red.sum(s_eff * Bs)
             )
+            if not math.isfinite(pred):
+                return _finish(False, iteration - 1, r_norm, non_finite_hessp)
             if pred <= 0.0:
                 delta *= 0.25
                 delta_history.append(delta / math.sqrt(n_global))
@@ -510,7 +553,11 @@ def tr_newton_bounded(
         # value did not measurably increase, trust the model (rho = 1) -- the
         # gradient test still guards convergence.
         eps_f = 10.0 * np.finfo(float).eps * (1.0 + abs(phi))
-        if pred <= eps_f and ared >= -eps_f:
+        if not math.isfinite(phi_try):
+            # An inadmissible point, also for nan and -inf: rejected, and the
+            # radius shrinks
+            rho = -math.inf
+        elif pred <= eps_f and ared >= -eps_f:
             rho = 1.0
         else:
             rho = ared / pred
@@ -534,8 +581,9 @@ def tr_newton_bounded(
 
         if accepted:
             x, phi, grad = x_try, phi_try, grad_try
-            if callback is not None:
-                callback(_shaped(x))
+            if callback is not None and _stop_requested(callback(_shaped(x))):
+                # max_grad of the point that is returned
+                return _finish(True, iteration, kkt_residual()[1], "STOPPED BY CALLBACK")
         else:
             if delta < 1e-14 * delta_cap:
                 return _finish(
@@ -543,11 +591,8 @@ def tr_newton_bounded(
                     "NO CONVERGENCE: trust region collapsed",
                 )
 
-    r_free = _kkt_residual(
-        grad, x, lo=bounds_lo, hi=bounds_hi, zero_mask=zero_mask
-    )
-    r_norm = red.max(xp.abs(r_free))
-    if r_norm < gtol:
+    r_free, r_norm = kkt_residual()
+    if r_norm <= gtol:
         return _finish(
             True, maxiter, r_norm,
             "CONVERGENCE: NORM_OF_PROJECTED_GRADIENT_<=_GTOL",
