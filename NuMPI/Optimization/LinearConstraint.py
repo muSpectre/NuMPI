@@ -45,6 +45,7 @@ reduced scalars reach the host.
 """
 
 import math
+import warnings
 
 import numpy as np
 from array_api_compat import array_namespace, is_numpy_array
@@ -214,10 +215,14 @@ class LinearConstraint:
             constraint (assumes ``a_i = 0`` at those indices, which is the
             usual case since volume-like weights vanish there).
         tol : float, optional
-            Also stop once ``|Phi(mu)| < tol``. Default 1e-14. Usually a Newton
-            step lands on the root (to roundoff) first.
+            Also stop once ``|Phi(mu)| <= tol * max(|target|, <|a|, |x|>)``,
+            i.e. relative to the size of the terms of the constraint. Default
+            1e-14. Usually a Newton step lands on the root (to roundoff)
+            first.
         max_iter : int, optional
-            Maximum number of steps, a safeguard. Default 60.
+            Maximum number of steps, a safeguard. Default 60. A
+            ``RuntimeWarning`` is issued if they do not suffice to meet the
+            constraint to a relative ``1e-8``.
 
         Returns
         -------
@@ -278,9 +283,12 @@ class LinearConstraint:
         # Bracket of the root: Phi(mu_lo) > 0 > Phi(mu_hi) (Phi is non-increasing)
         mu, mu_lo, mu_hi = 0.0, -math.inf, math.inf
         mu_prev, phi_prev, newton = None, math.inf, False
+        # The size of the terms of the constraint: an absolute tolerance
+        # would accept any point for a problem whose target is that small
+        scale = max(abs(target), float(pnp.sum(xp.abs(a * clipped(mu)))))
         for _ in range(max_iter):
             phi, slope = phi_and_slope(mu)
-            if abs(phi) < tol or (newton and same_piece(mu_prev, mu)):
+            if abs(phi) <= tol * scale or (newton and same_piece(mu_prev, mu)):
                 break
             # A Newton step that did not halve |Phi| is not trusted twice in a row
             slow = newton and abs(phi) > 0.5 * abs(phi_prev)
@@ -305,5 +313,12 @@ class LinearConstraint:
                     )
             if mu == mu_prev:
                 break  # the bracket has shrunk to roundoff
+        else:
+            phi = float(pnp.sum(a * clipped(mu))) - target
+            if abs(phi) > 1e-8 * scale:
+                warnings.warn(
+                    f"LinearConstraint.project: the constraint is violated by {phi:g} "
+                    f"after {max_iter} steps (terms of size {scale:g})",
+                    RuntimeWarning, stacklevel=2)
 
         return xp.reshape(clipped(mu), shape)

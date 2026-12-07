@@ -284,9 +284,7 @@ def l_bfgs_subspace(
         # ------------------------------------------------------------------
         # 1. Free set and free KKT residual at the current iterate.
         # ------------------------------------------------------------------
-        free = _free_set(x, grad, lo, hi, a, pnp)
-        r, mu = _free_residual(grad, free, a, pnp)
-        r_norm = float(pnp.max(xp.abs(r)))
+        free, r, mu, r_norm = _free_set_and_residual(x, grad, lo, hi, a, gtol, pnp)
 
         if disp and _is_root(comm):
             alpha_str = "-" if alpha is None else f"{alpha:.2e}"
@@ -354,12 +352,11 @@ def l_bfgs_subspace(
         history.add(x_new - x, grad_new - grad, maxcor)
         x, phi, grad = x_new, phi_new, grad_new
 
-        if callback is not None and callback(xp.reshape(x, shape)) is True:
-            return _result(True, x, phi, grad, iteration + 1, nfev, r_norm, shape,
-                           "STOPPED BY CALLBACK")
+        if callback is not None and _stop_requested(callback(xp.reshape(x, shape))):
+            message = "STOPPED BY CALLBACK"
         if message is not None:
-            free = _free_set(x, grad, lo, hi, a, pnp)
-            r_norm = float(pnp.max(xp.abs(_free_residual(grad, free, a, pnp)[0])))
+            # max_grad of the point that is returned
+            r_norm = _free_set_and_residual(x, grad, lo, hi, a, gtol, pnp)[3]
             return _result(True, x, phi, grad, iteration + 1, nfev, r_norm, shape, message)
 
     return _result(False, x, phi, grad, maxiter, nfev, r_norm, shape,
@@ -370,43 +367,125 @@ def l_bfgs_subspace(
 # Free set and residual
 # ---------------------------------------------------------------------------
 
-def _multiplier(grad, mask, a, pnp):
+def _stop_requested(answer):
+    """True if a callback returned True, as a ``bool`` or a NumPy boolean (the
+    result of a comparison of NumPy scalars); any other value, ``None``
+    included, lets the run continue."""
+    return isinstance(answer, (bool, np.bool_)) and bool(answer)
+
+
+def _multiplier(grad, mask, a, pnp, default=0.0):
     """
     Multiplier of the equality ``<a, x> = target``: the ``a``-weighted mean
-    of the gradient over ``mask``. Zero without a constraint or if ``mask``
-    holds no unknown with a nonzero weight.
+    of the gradient over ``mask``. Zero without a constraint, and ``default``
+    if ``mask`` holds no unknown with a nonzero weight.
     """
     if a is None:
         return 0.0
     xp = array_namespace(grad)
     den = float(pnp.sum(xp.where(mask, a * a, 0.0)))
     if den == 0.0:
-        return 0.0
+        return default
     return float(pnp.sum(xp.where(mask, a * grad, 0.0))) / den
 
 
-def _free_set(x, grad, lo, hi, a, pnp):
+def _pushed_into_box(r, at_lo, at_hi):
+    """Mask of the unknowns that the projected gradient ``r`` does not pin:
+    those inside the box, and those on a bound that ``r`` pushes off it."""
+    return ~((at_lo & (r >= 0)) | (at_hi & (r <= 0)))
+
+
+def _multiplier_on_bounds(grad, at_lo, at_hi, a, pnp):
     """
-    Boolean mask of the unknowns that may move.
+    Multiplier of the equality when no unknown with a weight is strictly
+    inside the box, so that none of them defines it.
+
+    An unknown on a bound is stationary for the multiplier ``mu`` if
+    ``grad - mu a`` does not push it into the box. With ``V(mu)`` the unknowns
+    for which it does, ``Phi(mu) = sum_V a (grad - mu a)`` is continuous,
+    piecewise linear and decreasing in ``mu``. Where it vanishes, either ``V``
+    is empty and the point is stationary for ``mu``, or the unknowns pushed in
+    from the two sides balance and ``mu`` is their own multiplier: they are
+    the ones to release. Safeguarded Newton steps find the root; each costs
+    two global sums.
+    """
+    xp = array_namespace(grad)
+    weight = float(pnp.sum(a * a))
+    if weight == 0.0:
+        return 0.0
+    mu = float(pnp.sum(a * grad)) / weight
+    mu_lo, mu_hi = -math.inf, math.inf
+    for _ in range(100):
+        r = grad - mu * a
+        pushed = _pushed_into_box(r, at_lo, at_hi)
+        den = float(pnp.sum(xp.where(pushed, a * a, 0.0)))
+        if den == 0.0:
+            return mu  # nothing is pushed into the box
+        phi = float(pnp.sum(xp.where(pushed, a * r, 0.0)))
+        if phi > 0.0:
+            mu_lo = mu
+        elif phi < 0.0:
+            mu_hi = mu
+        else:
+            return mu
+        # the Newton step is the multiplier of the unknowns in V
+        mu_new = mu + phi / den
+        if not mu_lo < mu_new < mu_hi:
+            mu_new = 0.5 * (mu_lo + mu_hi)
+        if mu_new == mu or not math.isfinite(mu_new):
+            return mu
+        mu = mu_new
+    return mu
+
+
+def _free_set_and_residual(x, grad, lo, hi, a, gtol, pnp):
+    """
+    The unknowns that may move, and the projected gradient on them.
 
     An unknown is pinned if it sits on a bound and the projected gradient
     pushes it further into that bound. Every other unknown is free, including
     unknowns on a bound whose projected gradient points back into the box:
     these are released. With an equality constraint the projected gradient is
-    ``grad - mu a``, with ``mu`` from the unknowns strictly inside the box.
+    ``grad - mu a``. The multiplier ``mu`` that decides on the pinned
+    unknowns comes from the unknowns strictly inside the box or, if none of
+    them has a weight, from those on the bounds
+    (:func:`_multiplier_on_bounds`).
+
+    The residual takes its multiplier from the free set. Where it vanishes
+    (to ``gtol``), that multiplier decides on the pinned unknowns once more:
+    one that it pushes into the box by more than ``gtol`` is not stationary
+    and is released.
+
+    Returns ``(free, r, mu, r_norm)``: the mask, the projected gradient
+    (zero on the pinned unknowns), its multiplier and its largest absolute
+    entry.
     """
+    xp = array_namespace(grad)
     at_lo = x <= lo
     at_hi = x >= hi
-    mu = _multiplier(grad, ~(at_lo | at_hi), a, pnp)
-    r = grad if a is None else grad - mu * a
-    pinned = (at_lo & (r >= 0)) | (at_hi & (r <= 0))
-    return ~pinned
+    mu = _multiplier(grad, ~(at_lo | at_hi), a, pnp, default=None)
+    if mu is None:
+        mu = _multiplier_on_bounds(grad, at_lo, at_hi, a, pnp)
+    free = _pushed_into_box(grad if a is None else grad - mu * a, at_lo, at_hi)
+    while True:
+        # Without a free unknown that has a weight, the multiplier that chose
+        # the free set stands
+        r, mu = _free_residual(grad, free, a, pnp, default=mu)
+        r_norm = float(pnp.max(xp.abs(r)))
+        if a is None or r_norm > gtol:
+            return free, r, mu, r_norm
+        r_all = grad - mu * a
+        released = ~free & _pushed_into_box(r_all, at_lo, at_hi)
+        if float(pnp.max(xp.where(released, xp.abs(r_all), 0.0))) <= gtol:
+            return free, r, mu, r_norm
+        free = free | released
 
 
-def _free_residual(grad, free, a, pnp):
+def _free_residual(grad, free, a, pnp, default=0.0):
     """Projected gradient on the free unknowns (zero on the pinned ones), and
-    the multiplier ``mu`` of the equality it is projected with."""
-    mu = _multiplier(grad, free, a, pnp)
+    the multiplier ``mu`` of the equality it is projected with (``default``
+    if no free unknown has a weight)."""
+    mu = _multiplier(grad, free, a, pnp, default=default)
     r = grad if a is None else grad - mu * a
     return array_namespace(grad).where(free, r, 0.0), mu
 
@@ -552,7 +631,7 @@ def _tangent(d, free, a, pnp, precond=None):
     if den <= 0.0 and precond is not None:
         return _tangent(d, free, a, pnp)
     if den == 0.0:
-        return xp.zeros_like(d)
+        return d  # no free unknown has a weight: tangent as it is
     return d - (float(pnp.sum(a_free * d)) / den) * shift
 
 
