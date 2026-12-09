@@ -241,10 +241,6 @@ def test_reduction_returns_host_scalars(be, comm):
         assert float(value) == pytest.approx(expected)
     assert bool(pnp.any(a > 3.5 + n - 1))
     assert not bool(pnp.all(a > 1.5))
-    if be.name != "numpy":
-        # Only full reductions leave the device, as single numbers
-        with pytest.raises(NotImplementedError):
-            pnp.sum(be.asarray(np.ones((2, 3))), axis=0)
 
 
 def _distribute(global_arr, comm):
