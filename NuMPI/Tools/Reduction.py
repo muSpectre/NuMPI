@@ -26,7 +26,13 @@
 import math
 
 import numpy as np
-from array_api_compat import array_namespace, is_array_api_obj, is_numpy_array, is_cupy_array, device
+from array_api_compat import (
+    array_namespace,
+    device,
+    is_array_api_obj,
+    is_cupy_array,
+    is_numpy_array,
+)
 
 from .. import MPI
 
@@ -155,7 +161,7 @@ def _local_reduction(npop, arr, *args, **kwargs):
         For another npop, for more than one positional argument, for axis
         given both positionally and as a keyword, or for other keywords.
     """
-    # old cupy array stack trace = 
+    # old cupy array stack trace =
     # cupy.sum → float() -> np.asarray -> Allreduce into np.zeros_like(...) -> 0-d np.ndarray
     # new = cupy.sum -> 0-d cupy array
     xp = array_namespace(arr)
@@ -304,12 +310,12 @@ class Reduction:
             MPI.COMM_SELF which performs no inter-process communication,
             enabling the same code to run in serial mode.
         return_device: optional
-            Only relevant when using non-Numpy arrays. When true, 
-            results stay on the device (GPU). When False, 
+            Only relevant when using non-Numpy arrays. When true,
+            results stay on the device (GPU). When False,
             results are copied to host (CPU) via _host_compat
         device_aware: optional
-            True: MPI is CUDA-aware; device buffers are passed to Allreduce without copying them to the host. Only for CuPy and mpi4py communicators.
-            
+            True: MPI is CUDA-aware; device buffers are passed to Allreduce without copying them to the host.
+            Only for CuPy and mpi4py communicators.
         """
         if comm is None:
             self.comm = MPI.COMM_SELF
@@ -349,7 +355,7 @@ class Reduction:
         """
         local_result = npop(*npargs, *args, **kwargs)
         return self._allreduce(local_result, mpiop)
-    
+
     def _allreduce(self, local, mpiop):
         """Combine the local results of all ranks."""
         if _is_numpy_input(local):
@@ -581,7 +587,7 @@ class Reduction:
                     "dot of non-NumPy arrays takes no further arguments")
             xp = array_namespace(a, b)   # raises for mixed NumPy/CuPy input
             local = (xp.sum(a * b) if a.ndim == 1 and b.ndim == 1
-                     else xp.tensordot(a, b, axes=1)) # same result as np.dot when b has at most 2 dims (LBFGS's grad.T call.) 
+                     else xp.tensordot(a, b, axes=1)) # same result as np.dot
             return self._allreduce(local, "sum")
         return self._op(np.dot, (a, b), "sum", *args, **kwargs)
 

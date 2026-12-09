@@ -18,10 +18,9 @@ The `device_aware=True` cases additionally need NUMPI_CUDA_AWARE_MPI=1.
 import os
 
 import numpy as np
-import numpy.ma as ma
 import pytest
-
 from NuMPI.Tools import Reduction
+from numpy import ma
 
 
 @pytest.fixture
