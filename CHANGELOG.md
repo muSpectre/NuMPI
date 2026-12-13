@@ -3,6 +3,13 @@ Change log for NuMPI
 
 <!-- towncrier release notes start -->
 
+v0.19.1 (09Dec26)
+-----------------
+
+- PERF: Importing NuMPI no longer loads `NuMPI.Optimization`, and with it
+  `scipy.optimize`; the optimizers load on first use, which shortens the
+  import of packages that need only `MPI` and `Tools`
+
 v0.19.0 (07Dec26)
 -----------------
 
