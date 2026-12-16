@@ -13,78 +13,63 @@ v0.19.1 (09Dec26)
 v0.19.0 (07Dec26)
 -----------------
 
-- ENH: `l_bfgs_subspace`, a bound-constrained L-BFGS (optionally with one
-  `LinearConstraint`) for problems with many active bounds and a changing active
-  set, such as contact mechanics or densities under a volume constraint: the
-  search direction is zero on pinned entries and built from the free entries
-  only, the curvature pairs use the raw gradient, the Armijo test uses the
-  projected step (and, at roundoff, the approximate Armijo condition of
-  Hager & Zhang), and the projection leaves pinned entries in place.
-  `l_bfgs_bounded` and `l_bfgs_projected` stall on such problems. Options
-  `zero_mask`, `ftol`, `xtol` and a preconditioner `precond` (initial inverse
-  Hessian of the two-loop recursion). Runs on arrays of any array-API namespace
-  (NumPy, CuPy, ...)
+- ENH: `l_bfgs_subspace`, a bound-constrained L-BFGS (optionally with a
+  `LinearConstraint`) that converges on problems with many active bounds, where
+  `l_bfgs_bounded` and `l_bfgs_projected` stall
+- ENH: `l_bfgs_subspace` takes a preconditioner `precond` and runs on arrays of
+  any array-API namespace (NumPy, CuPy, ...)
 - ENH: `LinearConstraint` accepts weights of any array-API namespace (e.g.
   CuPy arrays on a GPU); `multiplier`, `tangent` and `project` then stay in that
   namespace and on that device
-- ENH: `LinearConstraint.project` finds the multiplier by safeguarded Newton
-  steps on its piecewise-linear root function instead of bisection: exact to
-  roundoff, with far fewer passes over the data and global sums (each a
-  device-to-host copy on a GPU)
-- BUG: `l_bfgs_bounded` keeps its search direction in the free subspace. The
-  two-loop recursion left nonzero components on entries that sit on a bound;
-  moving those back into the box raised the objective while the Armijo test
-  predicted a decrease, so the line search halved 3 to 10 times per
-  iteration. On coupled quadratics with active bounds the number of
-  evaluations drops from several hundred or thousand to that of SciPy's
-  L-BFGS-B; the minimiser is unchanged
-- BUG: `LinearConstraint.project` stops on a tolerance relative to the terms of the constraint (an absolute one accepted any
-  point for very small weights) and warns if its steps do not suffice to meet the constraint
-- BUG: `tr_newton_bounded` takes an unknown to be on a bound where it equals it, not within 1e-12 of it, and a projected
-  gradient equal to `gtol` as converged; its callback can stop the run by returning `True`
-- BUG: `tr_newton_bounded` ends when a Hessian-vector product or the gradient is not finite (the subproblem ran to its
-  last iteration), rejects a trial point whose energy is not finite, and refuses a start whose energy is not
-- API: `l_bfgs_bounded` and `l_bfgs_projected` are deprecated and now call
-  `l_bfgs_subspace`, which solves the same problems with the same arguments.
-  Both stalled on problems with many active bounds (hundreds to thousands of
-  evaluations where `l_bfgs_subspace` needs tens; `l_bfgs_projected` often did
-  not converge). The iterates differ. `ftol` and `xtol` return the iterate after
-  the step that met them, the tolerance `gtol` is met with `<=`, a failed line
-  search is reported as `LINE SEARCH FAILED` and a stop by the callback as
-  `STOPPED BY CALLBACK`, a start with a non-finite energy raises `ValueError`,
-  and the result has the number of evaluations `nfev`
+- ENH: `LinearConstraint.project` finds its multiplier by safeguarded Newton
+  steps instead of bisection: exact to roundoff, with far fewer passes over the
+  data and global sums
+- BUG: `l_bfgs_bounded` keeps its search direction off the bounds, so its line
+  search no longer halves 3 to 10 times per iteration; it needs as many
+  evaluations as SciPy's L-BFGS-B
+- BUG: `LinearConstraint.project` stops on a tolerance relative to the terms of
+  the constraint, not an absolute one, and warns if it cannot meet the
+  constraint
+- BUG: `tr_newton_bounded` takes an unknown to be on a bound only where it
+  equals it and accepts a projected gradient equal to `gtol`; its callback can
+  stop it by returning `True`
+- BUG: `tr_newton_bounded` stops on a non-finite gradient or Hessian-vector
+  product, rejects trial points with non-finite energy and refuses a start with
+  one
+- API: `l_bfgs_bounded` and `l_bfgs_projected` are deprecated and call
+  `l_bfgs_subspace`, which needs tens of evaluations where they needed hundreds
+  to thousands; the iterates differ
+- API: The L-BFGS optimizers report `nfev`, a failed line search and a stop by
+  the callback, and raise `ValueError` for a start whose energy is not finite
 - PERF: `tr_newton_bounded` saves one Hessian-vector product per iteration whose step the bounds did not clip
 - CI: Tagging a release creates its page on GitHub from the version's section of the change log
 
 v0.18.2 (15Nov26)
 -----------------
 
-- BUG: `constrained_conjugate_gradients_with_restart` leaves a starting point that
-  has every variable on its bound: with an empty free set, it takes a projected
-  steepest-descent step on the variables whose gradient points into the feasible
-  region; before, it ran to `maxiter` without moving (#110)
+- BUG: `constrained_conjugate_gradients_with_restart` leaves a start with every
+  variable on its bound by a projected steepest-descent step, instead of running
+  to `maxiter` (#110)
 
 v0.18.1 (31Oct26)
 -----------------
 
 - ENH: `tr_newton_bounded` works on arrays of any array-API namespace, e.g. CuPy
-  arrays on a GPU: the iteration stays in the namespace and on the device of `x0`,
-  and only reduced scalars come to the host
+  on a GPU: it stays on the device of `x0` and brings only reduced scalars to
+  the host
 - ENH: `Reduction` reduces arrays of other namespaces completely in their own
   namespace and returns the result on the host
 - ENH: `gpu` extra (CuPy); a GPU CI job tests the trust region on CuPy arrays
 - BUILD: Requires array-api-compat
-- BUG: `Reduction` recognizes CuPy arrays (whose class does not carry
-  `__array_namespace__`) as arrays of another namespace; before, they took the
-  NumPy path, where `max`/`min` failed and `sum` handed MPI a device buffer
+- BUG: `Reduction` recognizes CuPy arrays; before, they took the NumPy path,
+  where `max` and `min` failed and `sum` handed MPI a device buffer
 
 v0.18.0 (30Oct26)
 -----------------
 
-- BUG: The default Steihaug tolerance of `tr_newton_bounded` is measured relative to
-  the projected gradient at the first iterate, so it no longer depends on the units
-  of the objective; for gradients of order 1/N it had demanded a nearly exact
-  subproblem solve from the first iteration on
+- BUG: The default Steihaug tolerance of `tr_newton_bounded` is relative to the
+  first projected gradient, so it no longer depends on the units of the
+  objective
 - ENH: `tr_newton_bounded(hessp_tol=True)` passes the Steihaug tolerance to
   `hessp`, so an inexactly evaluated Hessian product need only be as accurate as
   the subproblem it serves
@@ -94,9 +79,9 @@ v0.17.1 (27Oct26)
 
 - API: Requires Python 3.10 or later; support for Python 3.8 and 3.9 is
   dropped
-- BUG: `load_npy` and `save_npy` failed for data in non-native byte order
-  (e.g. big-endian files) when mpi4py is installed; such files now load and
-  save with their data type preserved, like with `numpy.load` and `numpy.save`
+- BUG: `load_npy` and `save_npy` handle data in non-native byte order (e.g.
+  big-endian files) with mpi4py installed, and keep its data type like
+  `numpy.load` and `numpy.save`
 - BUG: `load_npy` and `save_npy` failed with mpi4py for data types the MPI
   library does not provide (e.g. half precision with Ubuntu's Open MPI)
 - BUG: `save_npy` wrote the header length in native byte order, which
@@ -105,25 +90,20 @@ v0.17.1 (27Oct26)
 v0.17.0 (27Oct26)
 -----------------
 
-- ENH: `NuMPI.FFT` with FFT engines that share the interface and conventions
-  of muGrid's `FFTEngine` (muGrid >= 1.6.0). `NumpyFFTEngine` runs serially
-  on 1D, 2D and 3D grids and needs only numpy; `make_fft_engine` returns it
-  for a single process and muGrid's engine for multiple processes, so codes
-  written for muGrid's FFTs run serially without muGrid installed.
-- ENH: `Testing.Fixtures.MPITestFixture` falls back to the MPI stub if mpi4py
-  is not installed, so downstream test suites no longer need their own
-  fallback; new `serial_only` marker for tests that must run on one process
+- ENH: `NuMPI.FFT`, FFT engines with the interface of muGrid's `FFTEngine`; on
+  one process `make_fft_engine` returns a NumPy engine, so codes run serially
+  without muGrid
+- ENH: `Testing.Fixtures.MPITestFixture` falls back to the MPI stub without
+  mpi4py; the new `serial_only` marker is for tests that must run on one process
 - BUILD: New `fft` extra installing muGrid (requires Python >= 3.10); muGrid
   must be compiled with MPI support for parallel FFTs
 
 v0.16.0 (27Oct26)
 -----------------
 
-- ENH: `Reduction` (and with it the optimizers and `Testing.Assertions`)
-  accepts communicators that are not mpi4py's, such as muGrid's
-  `Communicator`, through a small protocol: `allreduce(array, op)` with `op`
-  one of "sum", "max", "min", `compare`, `size` and `rank`. mpi4py
-  communicators work as before; mpi4py is not needed for the new path.
+- ENH: `Reduction`, and with it the optimizers, accepts communicators other than
+  mpi4py's, such as muGrid's `Communicator`, that provide `allreduce`, `size`
+  and `rank`
 - API: `Reduction.any` and `Reduction.all` reduce as max/min over 0/1, which
   every communicator supports, instead of logical or/and; results are unchanged.
 - ENH: The `callback` of `l_bfgs_bounded` can stop the optimization by
@@ -133,11 +113,9 @@ v0.16.0 (27Oct26)
 v0.15.2 (18Sep26)
 -----------------
 
-- BUG: `tr_newton_bounded` kept iterating after it had converged whenever
-  every step was trust-region-limited (near-zero curvature along the
-  gradient), because the convergence test was skipped after a boundary-limited
-  step. It ran to `maxiter` and returned a result that depended on the
-  iteration budget.
+- BUG: `tr_newton_bounded` stops once converged even when every step is limited
+  by the trust region; before, it ran to `maxiter` and its result depended on
+  the iteration budget
 
 v0.15.1 (28Jul26)
 -----------------
@@ -164,18 +142,13 @@ v0.13.0 (11Jun26)
 v0.12.0 (09Jun26)
 -----------------
 
-- BUG: `load_npy` no longer requires the subdomains to tile the global grid,
-  restoring partial (sub-region) reads that were rejected since v0.11.0
-  (closes #85). The tiling check is still enforced on `save_npy`, where gaps
-  or overlaps would corrupt the output file.
-- ENH: MPI-parallelized the bound constrained conjugate gradient *with* restart
-  (Polonsky & Keer 1999) and exposed it as
-  `constrained_conjugate_gradients_with_restart`; it now supports `jac`,
-  `callback`, arbitrary lower `bounds` and a `communicator`, matching the
-  without-restart variant
-- BUG: Fixed a `0 * inf = nan` in the restart variant's conjugate-direction
-  update when the free set empties, and switched its convergence test to the
-  projected (KKT) residual so it converges on fully bound-active solutions
+- BUG: `load_npy` again reads sub-regions whose subdomains do not tile the
+  global grid (closes #85); `save_npy` still requires the tiling
+- ENH: `constrained_conjugate_gradients_with_restart`, MPI-parallel
+  bound-constrained conjugate gradients with restart (Polonsky & Keer 1999),
+  with `jac`, `callback`, `bounds` and `communicator`
+- BUG: The restart variant no longer produces NaN when the free set empties, and
+  it converges on solutions with every variable on its bound
 
 v0.11.0 (20May26)
 -----------------

@@ -86,6 +86,12 @@ exclude = [
     "/maintenance",
 ]
 
+[tool.changelog-fragments]
+# The style .github/check_changelog_fragments.py checks fragments against;
+# see changelog.d/README.md. `wrap` must match the template.
+wrap = 80
+max-chars = 200
+
 [tool.towncrier]
 # Fragments in changelog.d/, see changelog.d/README.md
 directory = "changelog.d"
