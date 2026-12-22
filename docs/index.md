@@ -20,6 +20,8 @@ without any MPI installation.
 - **Parallel optimizers.** L-BFGS (unconstrained, bound-constrained, and with a
   linear equality), a bound-constrained trust-region Newton-CG and constrained
   conjugate gradients, all operating on distributed arrays.
+- **Logging.** `Logger` writes the progress of an iterative calculation as a table to
+  the screen or a file.
 - **Testing utilities.** pytest fixtures for communicators of several sizes and
   assertions that agree across processes.
 
@@ -57,5 +59,6 @@ Run it serially with `python example.py`, or in parallel with
   grids.
 - [Optimizers](optimization.md) — the parallel minimizers and the conventions
   for distributed objectives.
+- [Logging](logging.md) — tables of the progress of iterative calculations.
 - [Testing utilities](testing.md) — pytest fixtures and parallel assertions.
 - [Changelog](changelog.md)
