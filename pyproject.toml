@@ -46,6 +46,8 @@ test = [
     # Arrays on a non-CPU device that refuse conversion to NumPy, so the
     # array-namespace code is checked on the CPU too
     "array-api-strict>=2.6",
+    # Logger.read_convergence_log returns a data frame
+    "pandas",
 ]
 
 [project.urls]
