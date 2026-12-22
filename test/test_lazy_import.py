@@ -3,13 +3,20 @@ Importing NuMPI does not load `NuMPI.Optimization`, and with it
 `scipy.optimize`; the optimizers load on first use.
 """
 
+import os
 import subprocess
 import sys
 
 
 def _run(code):
+    # The child inherits the Open MPI environment of the rank running the
+    # test. If it called MPI_Init it would try to join the running job, which
+    # can hang under mpirun. The checks here only import NuMPI, so the child
+    # does not need MPI at all: tell mpi4py not to initialize it.
+    env = dict(os.environ, MPI4PY_RC_INITIALIZE="0")
     return subprocess.run(
-        [sys.executable, "-c", code], check=True, capture_output=True, text=True
+        [sys.executable, "-c", code], check=True, capture_output=True, text=True,
+        env=env, timeout=120,
     ).stdout.strip()
 
 

@@ -71,17 +71,27 @@ def _validate_subdomain(
     nb_subdomain_grid_pts_arr = np.asarray(nb_subdomain_grid_pts, dtype=np.int64)
     nb_grid_pts_arr = np.asarray(nb_grid_pts, dtype=np.int64)
 
+    local_error = None
     if np.any(subdomain_locations_arr < 0):
-        raise ValueError(
+        local_error = (
             f"subdomain_locations must be non-negative; got {tuple(subdomain_locations)}"
         )
-
-    if np.any(subdomain_locations_arr + nb_subdomain_grid_pts_arr > nb_grid_pts_arr):
-        raise ValueError(
+    elif np.any(subdomain_locations_arr + nb_subdomain_grid_pts_arr > nb_grid_pts_arr):
+        local_error = (
             f"Local subdomain (location={tuple(subdomain_locations)}, "
             f"size={tuple(nb_subdomain_grid_pts)}) extends beyond the global "
             f"grid {tuple(nb_grid_pts)}"
         )
+
+    # The bounds check must fail on all ranks or on none: callers (e.g.
+    # `NPYFile.read`) hold an open MPI file handle, and closing it is
+    # collective. If only some ranks raised, they would block in
+    # `MPI_File_close` while the others wait in the subsequent collective read.
+    if Reduction(comm).any(local_error is not None):
+        if local_error is None:
+            local_error = "Subdomain on another MPI rank is invalid (non-negative " \
+                          "location and extent within the global grid required)"
+        raise ValueError(local_error)
 
     if not check_tiling:
         return
@@ -269,7 +279,15 @@ class NPYFile(MPIFileView):
         return data.view(self.dtype)
 
     def close(self):
-        self.file.Close()
+        if self.file is not None:
+            self.file.Close()
+            self.file = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        self.close()
 
 
 def mpi_open(fn, comm, format=None):
@@ -386,28 +404,27 @@ def save_npy(
 
     # Open for writing and dump header into file
     file = MPI.File.Open(comm, fn, MPI.MODE_CREATE | MPI.MODE_WRONLY)
-    if comm.rank == 0:
-        file.Write(magic_str)
-        # Header length is a little-endian unsigned short (NPY format version 1.0)
-        file.Write(np.array(len(arr_dict_str), dtype="<u2").tobytes())
-        file.Write(arr_dict_str.encode("latin-1"))
+    try:
+        if comm.rank == 0:
+            file.Write(magic_str)
+            # Header length is a little-endian unsigned short (NPY format version 1.0)
+            file.Write(np.array(len(arr_dict_str), dtype="<u2").tobytes())
+            file.Write(arr_dict_str.encode("latin-1"))
 
-    # Write data
-    with cast_mpi_types(data.dtype, nb_grid_pts, nb_subdomain_grid_pts, subdomain_locations,
-                        nb_components, fortran_order, components_are_leading) as [etype, filetype]:
-        file.Set_view(header_length, etype, filetype)
-        # The header records the actual data type and byte order
-        file.Write_all(_mpi_buffer(data))
-
-    # Close file
-    file.Close()
+        # Write data
+        with cast_mpi_types(data.dtype, nb_grid_pts, nb_subdomain_grid_pts, subdomain_locations,
+                            nb_components, fortran_order, components_are_leading) as [etype, filetype]:
+            file.Set_view(header_length, etype, filetype)
+            # The header records the actual data type and byte order
+            file.Write_all(_mpi_buffer(data))
+    finally:
+        # A file left open is closed by MPI_Finalize, which can crash Open MPI
+        file.Close()
 
 
 def load_npy(
         fn, subdomain_locations: Sequence[int] | None = None,
         nb_subdomain_grid_pts: Sequence[int] | None = None,
         components_are_leading=True, comm=MPI.COMM_WORLD):
-    file = NPYFile(fn, comm)
-    data = file.read(subdomain_locations, nb_subdomain_grid_pts, components_are_leading)
-    file.close()
-    return data
+    with NPYFile(fn, comm) as file:
+        return file.read(subdomain_locations, nb_subdomain_grid_pts, components_are_leading)
