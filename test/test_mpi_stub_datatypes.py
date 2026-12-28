@@ -283,3 +283,25 @@ def test_large_array_is_read_without_copies_or_loops(tmp_path):
     np.testing.assert_array_equal(
         np.load(tmp_path / "written.npy", mmap_mode="r")[::397, ::401], data[::397, ::401]
     )
+
+
+def test_mean_allocates_no_array_of_ones():
+    """The mean divides by the number of elements; counting them through the
+    sum of an array of ones took as much memory as the data"""
+    from NuMPI.Tools import Reduction
+
+    reduction = Reduction(MPIStub.COMM_SELF)
+    data = np.random.default_rng(4).random((2000, 2000))
+    tracemalloc.start()
+    mean = reduction.mean(data)
+    _, peak = tracemalloc.get_traced_memory()
+    tracemalloc.stop()
+    assert mean == pytest.approx(data.mean())
+    assert peak < 0.1 * data.nbytes
+
+    # Masked elements do not count
+    masked = np.ma.masked_array(data, mask=data > 0.5)
+    assert reduction.mean(masked) == pytest.approx(data[data <= 0.5].mean())
+    assert reduction.mean(np.arange(10)) == 4.5
+    # Along an axis, as before
+    np.testing.assert_allclose(reduction.mean(data, axis=0), data.mean(axis=0))
