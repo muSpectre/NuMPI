@@ -34,7 +34,7 @@ implement it and submit it back to us.
 
 from collections.abc import Sequence
 from enum import Enum
-from io import TextIOBase
+from io import TextIOBase, UnsupportedOperation
 
 import numpy as np
 
@@ -526,7 +526,7 @@ class File(object):
             )
 
         self.already_open = False
-        if not hasattr(filename, "read"):
+        if not (hasattr(filename, "read") or hasattr(filename, "write")):
             self._file = open(filename, amode.std_mode())
         else:
             self.already_open = True
@@ -534,16 +534,58 @@ class File(object):
                 self._file = filename.buffer
             else:
                 self._file = filename
+        # A stream that cannot seek (a pipe, an HTTP response) can still be
+        # read or written from front to back. We then keep track of the
+        # position ourselves.
+        try:
+            self._seekable = self._file.seekable()
+        except AttributeError:
+            self._seekable = True
+        self._position = 0
         self.Set_view()
 
     def Close(self):
         self._file.close()
 
+    def _tell(self):
+        """Position in the file, in bytes."""
+        if self._seekable:
+            return self._file.tell()
+        return self._position
+
+    def _seek(self, position):
+        """Move to `position` (in bytes). A stream that cannot seek is only
+        asked to stay where it is."""
+        if self._seekable:
+            self._file.seek(position)
+        elif position != self._position:
+            raise UnsupportedOperation(
+                f"The stream cannot seek; it is at byte {self._position} and "
+                f"cannot move to byte {position}.")
+
+    def Get_size(self):
+        """Size of the file in bytes."""
+        position = self._file.tell()
+        size = self._file.seek(0, 2)
+        self._file.seek(position)
+        return size
+
+    def Set_size(self, size):
+        """Truncate or extend the file to `size` bytes."""
+        position = self._file.tell()
+        if self._file.seek(0, 2) < size:
+            # Not every stream extends on `truncate`
+            self._file.seek(size - 1)
+            self._file.write(b"\x00")
+        else:
+            self._file.truncate(size)
+        self._file.seek(position)
+
     def Get_position(self):
         """Return the current position of the individual file pointer.
         Note: Position is measured in etype units relative to the current file view.
         """
-        return (self._file.tell() - self._view_start) // self._etype.bytesize
+        return (self._tell() - self._view_start) // self._etype.bytesize
 
     def _read_into(self, view, nb_bytes):
         """Fill `view` with the next `nb_bytes` bytes of the file; returns the
@@ -561,6 +603,7 @@ class File(object):
             if not n:
                 break
             nb_read += n
+        self._position += nb_read
         return nb_read
 
     def Read(self, buf):
@@ -579,21 +622,22 @@ class File(object):
                 buf[...] = data
                 return
             if self._filetype is None:
-                self._file.seek(self._view_start)
+                self._seek(self._view_start)
                 # read until the buffer is full
                 self._read_into(view, len(view))
             else:
                 e_size = self._filetype.element_bytesize
                 i_byte = 0
                 for position, size in self._filetype.iterate_chunks():
-                    self._file.seek(self._view_start + position * e_size)
+                    self._seek(self._view_start + position * e_size)
                     nb_bytes = min(size * e_size, len(view) - i_byte)
                     self._read_into(view[i_byte:i_byte + nb_bytes], nb_bytes)
                     i_byte += nb_bytes
-            self._view_start = self._file.tell()
+            self._view_start = self._tell()
         except Exception:
             if not self.already_open:
                 self.Close()
+            raise
 
     Read_all = Read
 
@@ -614,17 +658,19 @@ class File(object):
                 view = memoryview(np.ascontiguousarray(buf)).cast("B")
             buf = view
         if self._filetype is None:
-            self._file.seek(self._view_start)
+            self._seek(self._view_start)
             self._file.write(buf)
+            self._position += len(buf)
         else:
             e_size = self._filetype.element_bytesize
             i_byte = 0
             for position, size in self._filetype.iterate_chunks():
-                self._file.seek(self._view_start + position * e_size)
+                self._seek(self._view_start + position * e_size)
                 nb_bytes = size * e_size
                 self._file.write(buf[i_byte: i_byte + nb_bytes])
+                self._position += nb_bytes
                 i_byte += nb_bytes
-        self._view_start = self._file.tell()
+        self._view_start = self._tell()
 
     Write_all = Write
 
