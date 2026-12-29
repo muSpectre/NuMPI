@@ -622,8 +622,46 @@ class Variable:
         finally:
             filetype.Free()
 
+    def _missing(self, data):
+        """Mask of the values of `data` that the attributes of the variable
+        declare missing; `None` if there are none."""
+        if data.dtype.kind == "S":
+            return None
+        mask = None
+
+        def combine(condition):
+            nonlocal mask
+            mask = condition if mask is None else mask | condition
+
+        def values(name):
+            # Attributes are compared in the type of the variable
+            value = self.attributes.get(name)
+            if value is None or isinstance(value, (str, bytes)):
+                return []
+            try:
+                return np.atleast_1d(value).astype(data.dtype).tolist()
+            except (TypeError, ValueError, OverflowError):
+                return []
+
+        for name in ["_FillValue", "missing_value"]:
+            for value in values(name):
+                if value != value:
+                    combine(np.isnan(data))
+                else:
+                    combine(data == value)
+        valid_range = values("valid_range")
+        valid_min = values("valid_min") or valid_range[:1]
+        valid_max = values("valid_max") or valid_range[1:2]
+        if valid_min:
+            combine(data < valid_min[0])
+        if valid_max:
+            combine(data > valid_max[0])
+        if mask is not None and not mask.any():
+            mask = None
+        return mask
+
     def read(self, subdomain_locations=None, nb_subdomain_grid_pts=None,
-             out=None):
+             out=None, masked=False):
         """
         Read the variable, or a rectangular window of it. The call is
         collective: every process of the communicator must make it, each
@@ -640,11 +678,20 @@ class Variable:
             C-contiguous array of the shape of the window and of type
             `dtype` that receives the data.
 
+        masked : bool, optional
+            Return a masked array in which missing values are masked. A
+            value is missing if it equals the attribute `_FillValue` or (one
+            of the values of) `missing_value`, or lies outside `valid_min`,
+            `valid_max` or `valid_range`. These are the rules of the
+            netCDF4 package, with one exception: without `_FillValue`, the
+            default fill value of the type masks nothing. (Default: False)
+
         Returns
         -------
-        data : numpy.ndarray
-            The data in native byte order. Values are as stored: they are
-            neither masked nor scaled (see `fill_value`).
+        data : numpy.ndarray or numpy.ma.MaskedArray
+            The data in native byte order. The values are as stored; they
+            are not scaled by `scale_factor` and `add_offset`. With `masked`
+            always a masked array, also if no value is missing.
         """
         self._file._check_open("r")
         starts, subshape = self._window(
@@ -675,6 +722,10 @@ class Variable:
             self._transfer(out, self.begin, shape, starts, write=False)
         if sys.byteorder == "little" and out.dtype.itemsize > 1:
             out.byteswap(inplace=True)
+        if masked:
+            mask = self._missing(out)
+            return np.ma.masked_array(
+                out, mask=np.ma.nomask if mask is None else mask)
         return out
 
     def write(self, data, subdomain_locations=None):

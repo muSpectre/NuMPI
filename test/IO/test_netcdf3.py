@@ -308,6 +308,89 @@ def test_definitions_end_with_the_first_write(comm_self):
             var.read()
 
 
+# ## Missing values
+
+
+def write_and_read(comm_self, data, attributes, **kwargs):
+    stream = io.BytesIO()
+    data = np.asarray(data)
+    with NetCDF3File(stream, "w", comm=comm_self) as nc:
+        nc.create_dimension("x", len(data))
+        nc.create_variable("a", data.dtype, "x", attributes).write(data)
+    with NetCDF3File(stream, comm=comm_self) as nc:
+        return nc.variables["a"].read(**kwargs)
+
+
+def test_masked_read(comm_self):
+    data = np.array([1.0, 2.0, 999.0, 4.0, -5.0, np.nan])
+
+    # Nothing is masked unless asked for
+    plain = write_and_read(comm_self, data, {"_FillValue": 999.0})
+    assert not isinstance(plain, np.ma.MaskedArray)
+    np.testing.assert_array_equal(plain, data)
+
+    def mask(attributes, values=data):
+        result = write_and_read(comm_self, values, attributes, masked=True)
+        assert isinstance(result, np.ma.MaskedArray)
+        np.testing.assert_array_equal(result.data, values)
+        return np.ma.getmaskarray(result).tolist()
+
+    assert mask({}) == [False] * 6
+    assert mask({"_FillValue": 999.0}) == [False, False, True, False, False, False]
+    assert mask({"missing_value": 999.0}) == [False, False, True, False, False, False]
+    # Both, and several missing values
+    assert mask({"_FillValue": 999.0, "missing_value": [1.0, 4.0]}) == [True, False, True, True, False, False]
+    assert mask({"_FillValue": np.nan}) == [False] * 5 + [True]
+    assert mask({"valid_min": 0.0}) == [False, False, False, False, True, False]
+    assert mask({"valid_max": 100.0}) == [False, False, True, False, False, False]
+    assert mask({"valid_range": [0.0, 100.0]}) == [False, False, True, False, True, False]
+    # The attribute is compared in the type of the variable (here, an
+    # integer attribute of a variable of doubles, as scipy writes it)
+    assert mask({"_FillValue": 999}) == [False, False, True, False, False, False]
+    # A value that the type cannot hold masks nothing
+    assert mask({"missing_value": "none"}) == [False] * 6
+
+    # Without the attribute, the default fill value of the type is an
+    # ordinary value
+    values = np.array([1, -127, 3], dtype="i1")
+    assert mask({}, values) == [False, False, False]
+    assert mask({"_FillValue": np.int8(-127)}, values) == [False, True, False]
+
+
+def test_masked_read_of_a_window_into_out(comm_self, example):
+    heights, mask = example
+    stream = io.BytesIO()
+    with NetCDF3File(stream, "w", comm=comm_self) as nc:
+        nc.create_dimension("x", 13)
+        nc.create_dimension("y", 7)
+        nc.create_variable("heights", "f8", ("x", "y"), {"_FillValue": 1e30}).write(
+            np.where(mask, 1e30, heights))
+    with NetCDF3File(stream, comm=comm_self) as nc:
+        out = np.empty((4, 3))
+        result = nc.variables["heights"].read((2, 1), (4, 3), out=out, masked=True)
+        assert result.data is out or np.shares_memory(result.data, out)
+        np.testing.assert_array_equal(np.ma.getmaskarray(result), mask[2:6, 1:4])
+        np.testing.assert_array_equal(result.compressed(), heights[2:6, 1:4][~mask[2:6, 1:4]])
+
+
+@needs_netcdf4
+def test_masked_read_agrees_with_netcdf4(comm_self, tmp_path):
+    fn = str(tmp_path / "masked.nc")
+    data = np.array([1.0, 2.0, 999.0, 4.0, -5.0])
+    with netCDF4.Dataset(fn, "w", format="NETCDF3_64BIT_OFFSET") as nc:
+        nc.createDimension("x", 5)
+        var = nc.createVariable("a", "f8", ("x",), fill_value=999.0)
+        var.missing_value = np.array([2.0])
+        var.valid_min = 0.0
+        var[:] = data
+    with netCDF4.Dataset(fn) as nc:
+        reference = nc["a"][:]
+    with NetCDF3File(fn, comm=comm_self) as nc:
+        result = nc.variables["a"].read(masked=True)
+    np.testing.assert_array_equal(np.ma.getmaskarray(result), np.ma.getmaskarray(reference))
+    assert np.ma.getmaskarray(result).tolist() == [False, True, True, False, True]
+
+
 # ## Streams
 
 

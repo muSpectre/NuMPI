@@ -155,8 +155,13 @@ with NetCDF3File("heights.nc", comm=comm) as nc:
 - **Header first.** The header holds dimensions, variables and all attributes
   and is written before the data: on the first `write` (or `end_define()`).
   Set the attributes before.
-- Values are returned as stored, in native byte order. Masking by
-  `Variable.fill_value` and scaling are left to the caller.
+- **Missing values.** Values are returned as stored, in native byte order.
+  `read(masked=True)` returns a masked array in which values equal to
+  `_FillValue` or `missing_value`, or outside `valid_min`, `valid_max` or
+  `valid_range`, are masked. These are the rules of the netCDF4 package, except
+  that the default fill value of a type masks nothing unless `_FillValue` names
+  it. Nothing is scaled by `scale_factor` and `add_offset`, and `write` neither
+  adds attributes nor fills what was not written.
 - Record variables (with an unlimited dimension) can be read but not written.
 
 The format layer is available separately: `NuMPI.IO.NetCDF3.parse_header` and
