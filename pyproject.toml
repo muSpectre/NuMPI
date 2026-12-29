@@ -48,6 +48,9 @@ test = [
     "array-api-strict>=2.6",
     # Logger.read_convergence_log returns a data frame
     "pandas",
+    # Reference implementation that the NetCDF reader and writer are checked
+    # against
+    "netCDF4",
 ]
 
 [project.urls]

@@ -27,3 +27,5 @@
 from .common import MPIFileIncompatibleResolutionError  # noqa: F401
 from .common import MPIFileTypeError  # noqa: F401
 from .NPY import load_npy, mpi_open, save_npy  # noqa: F401
+from .NetCDF3 import (NetCDF3File, NetCDFError,  # noqa: F401
+                      NotNetCDFError, TruncatedFileError)

@@ -197,11 +197,12 @@ def test_write_equals_numpy_load(tmp_path, fortran_order):
     if fortran_order:
         data = np.asfortranarray(data)
     fn = tmp_path / "data.npy"
-    save_npy(str(fn), data)
+    # Every process writes a file of its own (under `mpirun`, too)
+    save_npy(str(fn), data, comm=NuMPI.MPI.COMM_SELF)
     np.testing.assert_array_equal(np.load(fn), data)
 
     # An array that is not contiguous in memory
-    save_npy(str(fn), np.ascontiguousarray(data[::2, ::3]))
+    save_npy(str(fn), np.ascontiguousarray(data[::2, ::3]), comm=NuMPI.MPI.COMM_SELF)
     np.testing.assert_array_equal(np.load(fn), data[::2, ::3])
 
 
@@ -305,3 +306,20 @@ def test_mean_allocates_no_array_of_ones():
     assert reduction.mean(np.arange(10)) == 4.5
     # Along an axis, as before
     np.testing.assert_allclose(reduction.mean(data, axis=0), data.mean(axis=0))
+
+
+def test_set_size_of_a_file_opened_for_writing(tmp_path):
+    """An existing file opened with MODE_WRONLY is in append mode, where
+    writes ignore the position"""
+    from NuMPI import MPIStub
+    fn = str(tmp_path / "size.bin")
+    with open(fn, "wb") as f:
+        f.write(b"abc")
+    file = MPIStub.File.Open(MPIStub.COMM_SELF, fn, MPIStub.MODE_WRONLY)
+    file.Set_size(100)
+    assert file.Get_size() == 100
+    file.Set_size(2)
+    assert file.Get_size() == 2
+    file.Close()
+    with open(fn, "rb") as f:
+        assert f.read() == b"ab"

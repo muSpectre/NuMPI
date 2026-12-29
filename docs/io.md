@@ -108,3 +108,62 @@ order. The returned array has the data type of the file, as with `numpy.load`;
 e.g. a big-endian file gives a `>f8` array. Data types the MPI library does not
 provide, such as half precision with some MPI libraries, are transferred as raw
 bytes.
+
+## NetCDF
+
+`NetCDF3File` reads and writes NetCDF files in the classic format: CDF-1,
+CDF-2 (64-bit offsets) and CDF-5 (64-bit data). It needs no NetCDF library. The
+data goes through MPI I/O, like the `.npy` files above, and every process
+transfers a rectangular window of a variable.
+
+```python
+from NuMPI.IO import NetCDF3File
+
+with NetCDF3File("heights.nc", "w", comm=comm) as nc:
+    nc.create_dimension("x", nx)
+    nc.create_dimension("y", ny)
+    heights = nc.create_variable("heights", "f8", ("x", "y"),
+                                 attributes={"unit": "m"})
+    nc.attributes["title"] = "A rough surface"
+    # Collective: every process writes its subdomain
+    heights.write(local, subdomain_locations=(first_row, 0))
+
+with NetCDF3File("heights.nc", comm=comm) as nc:
+    heights = nc.variables["heights"]
+    heights.shape, heights.dtype, heights.attributes
+    local = heights.read(subdomain_locations=(first_row, 0),
+                         nb_subdomain_grid_pts=(nb_rows, ny))
+```
+
+- **Windows are not tied to the processes.** A single process can read or write
+  a file block by block, e.g. a few rows at a time, and so work on an array that
+  does not fit into memory. `read` takes an `out` array to reuse a buffer.
+  `write` converts to the big-endian byte order of the format in a copy of the
+  size of the window, which is another reason to write a large array in blocks.
+- **Calls are collective.** Every process of the communicator makes the same
+  sequence of `read` and `write` calls. A process without data passes an empty
+  window, or `None` to `write`.
+- **Streams.** The file may be a Python stream (an open file, `io.BytesIO`, an
+  object store file) instead of a name, for a communicator with one process.
+  The stream is not closed. Reading needs a stream that can seek; writing does
+  not if the variables are written from front to back.
+- **Large files.** Sizes follow from the dimensions, so variables of any size
+  can be read. The writer uses CDF-2 by default, in which only the last
+  variable may have 4 GiB or more, and switches to CDF-5 where the contents
+  need it (several such variables, unsigned or 64-bit integers). Pass
+  `version=` to fix the format; contents that do not fit raise an error.
+- **Header first.** The header holds dimensions, variables and all attributes
+  and is written before the data: on the first `write` (or `end_define()`).
+  Set the attributes before.
+- **Missing values.** Values are returned as stored, in native byte order.
+  `read(masked=True)` returns a masked array in which values equal to
+  `_FillValue` or `missing_value`, or outside `valid_min`, `valid_max` or
+  `valid_range`, are masked. These are the rules of the netCDF4 package, except
+  that the default fill value of a type masks nothing unless `_FillValue` names
+  it. Nothing is scaled by `scale_factor` and `add_offset`, and `write` neither
+  adds attributes nor fills what was not written.
+- Record variables (with an unlimited dimension) can be read but not written.
+
+The format layer is available separately: `NuMPI.IO.NetCDF3.parse_header` and
+`build_header` turn the header into a description of the file and back, without
+touching the data.
