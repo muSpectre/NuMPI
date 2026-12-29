@@ -75,16 +75,20 @@ class Datatype(object):
             lower_bound: int | None = None, upper_bound: int | None = None):
         self._numpy_type = numpy_type
 
-        # Check
+        # Chunks are kept as arrays, sorted by position and with contiguous
+        # ones merged: a datatype that describes a block of an array then has
+        # few chunks, however many elements it covers
+        chunk_positions = np.asarray(chunk_positions, dtype=np.int64).ravel()
+        chunk_sizes = np.asarray(chunk_sizes, dtype=np.int64).ravel()
         assert len(chunk_positions) == len(chunk_sizes)
-        try:
-            # Sort such that chunk positions are monotonically increasing
-            [chunk_positions, chunk_sizes] = zip(*sorted(zip(chunk_positions, chunk_sizes)))
+        if len(chunk_positions) > 1:
+            if np.any(chunk_positions[1:] < chunk_positions[:-1]):
+                # Sort such that chunk positions are monotonically increasing
+                order = np.argsort(chunk_positions, kind="stable")
+                chunk_positions = chunk_positions[order]
+                chunk_sizes = chunk_sizes[order]
             # Merge contiguous chunks for better I/O performance
-            [chunk_positions, chunk_sizes] = self.merge_contiguous_chunks(chunk_positions, chunk_sizes)
-        except ValueError:
-            # when there is no chunk specified (empty lists)
-            pass
+            chunk_positions, chunk_sizes = self.merge_contiguous_chunks(chunk_positions, chunk_sizes)
         self._chunk_positions = chunk_positions
         self._chunk_sizes = chunk_sizes
 
@@ -118,7 +122,7 @@ class Datatype(object):
 
     def iterate_chunks(self):
         """Iterate (position, size) of chunks."""
-        return zip(self._chunk_positions, self._chunk_sizes)
+        return zip(self._chunk_positions.tolist(), self._chunk_sizes.tolist())
 
     @staticmethod
     def merge_contiguous_chunks(positions, sizes):
@@ -162,27 +166,62 @@ class Datatype(object):
 
     free = Free
 
+    @property
+    def _extent(self):
+        """Extent of the type in units of elements."""
+        return self._upper_bound - self._lower_bound
+
+    @property
+    def _is_dense(self):
+        """Whether the type is a single chunk that fills its extent, so that
+        repetitions of it next to each other are a single chunk too."""
+        return (len(self._chunk_positions) == 1
+                and self._chunk_positions[0] == self._lower_bound
+                and self._chunk_sizes[0] == self._extent)
+
+    def _repeat(self, offsets, new_extent):
+        """
+        The datatype that holds this one at each of `offsets` (in units of
+        elements), with the extent `new_extent`.
+
+        Positions are computed for all repetitions at once. The number of
+        chunks is the number of repetitions times the chunks of this type
+        (before merging), so callers describe a contiguous run of a dense
+        type as one repetition of a longer chunk instead (see
+        `Create_subarray`).
+        """
+        offsets = np.asarray(offsets, dtype=np.int64).ravel()
+        positions = (offsets[:, np.newaxis] + self._chunk_positions[np.newaxis, :]).ravel()
+        chunk_sizes = np.tile(self._chunk_sizes, len(offsets))
+        return Datatype(
+            self._numpy_type, positions, chunk_sizes,
+            self._lower_bound, self._lower_bound + new_extent)
+
+    def _run(self, offsets, length, new_extent):
+        """
+        For a dense type: the datatype of runs of `length` elements of this
+        type, one starting at each of `offsets` (in units of elements).
+        """
+        offsets = np.asarray(offsets, dtype=np.int64).ravel()
+        return Datatype(
+            self._numpy_type, self._lower_bound + offsets,
+            np.full(len(offsets), length * self._extent, dtype=np.int64),
+            self._lower_bound, self._lower_bound + new_extent)
+
     def Create_contiguous(self, count):
         """Refer to MPI 5.0 Doc 5.1.2 Datatype Constructors MPI_TYPE_CONTIGUOUS"""
         # Special case
         if count == 0:
             return Datatype(self._numpy_type, [], [])
 
-        # Add corresponding offsets for each repetition
-        positions = np.tile(self._chunk_positions, count).reshape(count, -1)
-        extent = self._upper_bound - self._lower_bound
-        for i_count in range(count):
-            positions[i_count] += i_count * extent
-
-        # Sizes are simply repeated
-        chunk_sizes = np.tile(self._chunk_sizes, count)
-
+        extent = self._extent
         # Extent is a multiplication
         new_extent = count * extent
-
-        return Datatype(
-            self._numpy_type, positions.ravel(),
-            chunk_sizes, self._lower_bound, self._lower_bound + new_extent)
+        if self._is_dense:
+            # The repetitions are one chunk
+            return self._run([0], count, new_extent)
+        # Add corresponding offsets for each repetition
+        return self._repeat(np.arange(count, dtype=np.int64) * extent, new_extent)
 
     def Create_vector(self, count, blocklength, stride):
         """Refer to MPI 5.0 Doc 5.1.2 Datatype Constructors MPI_TYPE_VECTOR"""
@@ -190,22 +229,15 @@ class Datatype(object):
         if count == 0 or blocklength == 0:
             return Datatype(self._numpy_type, [], [])
 
-        # Add corresponding offsets for each repetition
-        positions = np.tile(self._chunk_positions, [count, blocklength]).reshape(count, blocklength, -1)
-        extent = self._upper_bound - self._lower_bound
-        for i_count in range(count):
-            for i_block in range(blocklength):
-                positions[i_count, i_block] += (i_count * stride + i_block) * extent
-
-        # Sizes are simply repeated
-        chunk_sizes = np.tile(self._chunk_sizes, count * blocklength)
-
+        extent = self._extent
         # Extent is a multiplication
         new_extent = count * blocklength * extent
-
-        return Datatype(
-            self._numpy_type, positions.ravel(),
-            chunk_sizes, self._lower_bound, self._lower_bound + new_extent)
+        block_offsets = np.arange(count, dtype=np.int64) * stride * extent
+        if self._is_dense:
+            # Each block is one chunk
+            return self._run(block_offsets, blocklength, new_extent)
+        offsets = block_offsets[:, np.newaxis] + np.arange(blocklength, dtype=np.int64) * extent
+        return self._repeat(offsets, new_extent)
 
     def Create_subarray(self, sizes, subsizes, starts, order):
         """Refer to MPI 5.0 Doc 5.1.3 Subarray Datatype Constructor MPI_TYPE_CREATE_SUBARRAY"""
@@ -214,34 +246,56 @@ class Datatype(object):
         assert len(starts) == len(sizes)
         assert order in [ORDER_C, ORDER_F]
 
+        sizes = [int(n) for n in sizes]
+        subsizes = [int(n) for n in subsizes]
+        starts = [int(n) for n in starts]
+
         # Special case
-        if np.any(subsizes == 0):
+        if any(n == 0 for n in subsizes):
             return Datatype(self._numpy_type, [], [])
 
-        # More or less a multidimensional version of 'Create_vector', plus some extra offsets due to 'starts'
-        positions = np.tile(self._chunk_positions, subsizes).reshape(*subsizes, -1)
-        extent = self._upper_bound - self._lower_bound
-        start_offsets = np.asarray(starts)
-
-        # Compute strides
-        if order is ORDER_F:
-            strides = np.multiply.accumulate([1, *sizes])[:-1]
-        else:  # order is ORDER_C
-            strides = np.flip(np.multiply.accumulate(np.flip([*sizes, 1]))[:-1])
-
-        # Add corresponding displacements for each repetition
-        for indices in np.ndindex(subsizes):
-            positions[indices] += np.dot(start_offsets + indices, strides) * extent
-
-        # Sizes are simply repeated
-        chunk_sizes = np.tile(self._chunk_sizes, np.multiply.reduce(subsizes))
-
+        extent = self._extent
         # For subarray, the extent is the whole array
-        new_extent = np.multiply.reduce(sizes) * extent
+        new_extent = int(np.multiply.reduce(sizes, dtype=np.int64)) * extent
 
-        return Datatype(
-            self._numpy_type, positions.ravel(),
-            chunk_sizes, self._lower_bound, self._lower_bound + new_extent)
+        # Axes from the one that varies fastest in the file to the slowest
+        axes = list(range(len(sizes)))
+        if order is ORDER_C:
+            axes.reverse()
+        # Number of elements between neighbors along each axis
+        strides = {}
+        stride = 1
+        for axis in axes:
+            strides[axis] = stride
+            stride *= sizes[axis]
+
+        # The elements of a dense type are contiguous along the fastest axis,
+        # and across every axis the subarray spans in full. Such a run is one
+        # chunk: a whole array is a single chunk, a block of it one chunk per
+        # row, instead of one per element.
+        run_length = 1
+        nb_run_axes = 0
+        if self._is_dense:
+            for axis in axes:
+                run_length *= subsizes[axis]
+                nb_run_axes += 1
+                if subsizes[axis] != sizes[axis]:
+                    break
+
+        # Offset of the first element of each run (of each element, for a
+        # type that is not dense), for all of them at once
+        offsets = np.zeros(1, dtype=np.int64)
+        for axis in axes[:nb_run_axes]:
+            offsets = offsets + starts[axis] * strides[axis]
+        for axis in axes[nb_run_axes:]:
+            along = (starts[axis] + np.arange(subsizes[axis], dtype=np.int64)) * strides[axis]
+            # Slower axes vary slower: positions stay in increasing order
+            offsets = (along[:, np.newaxis] + offsets[np.newaxis, :]).ravel()
+        offsets = offsets * extent
+
+        if self._is_dense:
+            return self._run(offsets, run_length, new_extent)
+        return self._repeat(offsets, new_extent)
 
 
 class BasicDatatype(Datatype):
@@ -439,6 +493,26 @@ class Intracomm(object):
 # ## Stub file I/O object
 
 
+def _memory_bytes(array):
+    """
+    The memory of the contiguous `array` as a flat view of bytes, in the order
+    the elements are stored in: row by row for a C-contiguous array, column by
+    column for a Fortran-contiguous one. `None` if the array is neither.
+    """
+    if array.flags.c_contiguous:
+        contiguous = array
+    elif array.flags.f_contiguous:
+        # Same memory, seen in the order it is laid out in
+        contiguous = array.T
+    else:
+        return None
+    if contiguous.dtype.hasobject:
+        return None
+    # A plain byte view; `cast` does not take every data type (e.g. those of
+    # non-native byte order)
+    return memoryview(contiguous.reshape(-1).view(np.uint8))
+
+
 class File(object):
     @classmethod
     def Open(cls, comm, filename, amode=MODE_RDONLY):
@@ -471,21 +545,51 @@ class File(object):
         """
         return (self._file.tell() - self._view_start) // self._etype.bytesize
 
+    def _read_into(self, view, nb_bytes):
+        """Fill `view` with the next `nb_bytes` bytes of the file; returns the
+        number of bytes read, which is less at the end of the file."""
+        readinto = getattr(self._file, "readinto", None)
+        nb_read = 0
+        while nb_read < nb_bytes:
+            if readinto is not None:
+                n = readinto(view[nb_read:nb_bytes])
+            else:
+                # A file-like object without `readinto`
+                data = self._file.read(nb_bytes - nb_read)
+                n = len(data)
+                view[nb_read:nb_read + n] = data
+            if not n:
+                break
+            nb_read += n
+        return nb_read
+
     def Read(self, buf):
         try:
+            if isinstance(buf, (list, tuple)):
+                # mpi4py's buffer specification, [data, type]
+                buf = buf[0]
+            # The bytes of the buffer in the order of its memory, which is
+            # the order of the file. The file is read straight into them: an
+            # intermediate copy of the data would double the memory needed.
+            view = _memory_bytes(buf)
+            if view is None:
+                # Not contiguous: read into a contiguous buffer and copy
+                data = np.empty(buf.shape, dtype=buf.dtype)
+                self.Read(data)
+                buf[...] = data
+                return
             if self._filetype is None:
                 self._file.seek(self._view_start)
                 # read until the buffer is full
-                nb_bytes = buf.size * buf.itemsize
-                data = self._file.read(nb_bytes)
+                self._read_into(view, len(view))
             else:
                 e_size = self._filetype.element_bytesize
-                data = bytearray()
+                i_byte = 0
                 for position, size in self._filetype.iterate_chunks():
                     self._file.seek(self._view_start + position * e_size)
-                    data += self._file.read(size * e_size)
-            buf[...] = np.frombuffer(data, dtype=buf.dtype, count=buf.size).reshape(
-                buf.shape, order='F' if not buf.flags.c_contiguous else 'C')
+                    nb_bytes = min(size * e_size, len(view) - i_byte)
+                    self._read_into(view[i_byte:i_byte + nb_bytes], nb_bytes)
+                    i_byte += nb_bytes
             self._view_start = self._file.tell()
         except Exception:
             if not self.already_open:
@@ -499,8 +603,16 @@ class File(object):
         self._filetype = filetype
 
     def Write(self, buf):
+        if isinstance(buf, (list, tuple)):
+            # mpi4py's buffer specification, [data, type]
+            buf = buf[0]
         if isinstance(buf, np.ndarray):
-            buf = buf.tobytes(order='F' if not buf.flags.c_contiguous else 'C')
+            # The bytes of the array in the order of its memory, without a
+            # copy of the data where it is contiguous
+            view = _memory_bytes(buf)
+            if view is None:
+                view = memoryview(np.ascontiguousarray(buf)).cast("B")
+            buf = view
         if self._filetype is None:
             self._file.seek(self._view_start)
             self._file.write(buf)
