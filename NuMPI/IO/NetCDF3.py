@@ -329,7 +329,9 @@ def _encode_attribute(value):
 
 def _needs_cdf5(dimensions, attributes, variables):
     """Whether the contents need the CDF-5 format: types that the older
-    formats lack, or a variable of 4 GiB or more that is not the last."""
+    formats lack, or a variable of 4 GiB or more. The older formats allow
+    that size only for the last variable of a file without record
+    variables."""
     nc_types = [v.nc_type for v in variables]
     for attrs in [attributes] + [v.attributes for v in variables]:
         nc_types += [_encode_attribute(value)[0] for value in attrs.values()]
@@ -340,7 +342,11 @@ def _needs_cdf5(dimensions, attributes, variables):
         return True
     sizes = [_data_size(v, dimensions) for v in variables
              if not _is_record(v, dimensions)]
-    return any(size > _MAX_VSIZE for size in sizes[:-1])
+    records = [_data_size(v, dimensions) for v in variables
+               if _is_record(v, dimensions)]
+    if not records:
+        sizes = sizes[:-1]
+    return any(size > _MAX_VSIZE for size in sizes + records)
 
 
 def _is_record(variable, dimensions):
@@ -428,6 +434,12 @@ def build_header(dimensions, attributes, variables, version=None,
 
     if sum(length is None for _, length in dimensions) > 1:
         raise ValueError("A file has at most one record dimension.")
+    for name, length in dimensions:
+        # A length of zero in the file marks the record dimension
+        if length is not None and length <= 0:
+            raise ValueError(
+                f"Dimension '{name}' has length {length}; the length of a "
+                f"dimension must be positive.")
 
     fixed = [v for v in variables if not _is_record(v, dimensions)]
     records = [v for v in variables if _is_record(v, dimensions)]
@@ -479,7 +491,7 @@ def build_header(dimensions, attributes, variables, version=None,
         begins[variable.name] = begin
         size = _data_size(variable, dimensions)
         if version != 5 and size > _MAX_VSIZE and (
-                variable in records or i < len(fixed) - 1):
+                records or i < len(fixed) - 1):
             raise ValueError(
                 f"Variable '{variable.name}' has 4 GiB or more of data. "
                 f"CDF-{version} allows this only for the last variable of a "
@@ -625,8 +637,7 @@ class Variable:
     def _missing(self, data):
         """Mask of the values of `data` that the attributes of the variable
         declare missing; `None` if there are none."""
-        if data.dtype.kind == "S":
-            return None
+        is_char = data.dtype.kind == "S"
         mask = None
 
         def combine(condition):
@@ -636,12 +647,28 @@ class Variable:
         def values(name):
             # Attributes are compared in the type of the variable
             value = self.attributes.get(name)
-            if value is None or isinstance(value, (str, bytes)):
+            if value is None:
                 return []
+            if isinstance(value, (str, bytes)) or is_char:
+                # A character variable has a single character as fill value
+                if isinstance(value, str):
+                    value = value.encode("latin-1", errors="replace")
+                if is_char and isinstance(value, bytes) and len(value) == 1:
+                    return [value]
+                return []
+            value = np.atleast_1d(value)
             try:
-                return np.atleast_1d(value).astype(data.dtype).tolist()
+                with np.errstate(all="ignore"):
+                    converted = value.astype(data.dtype)
             except (TypeError, ValueError, OverflowError):
                 return []
+            if data.dtype.kind in "iu" and not np.array_equal(
+                    converted.astype(np.float64) if value.dtype.kind == "f"
+                    else converted, value):
+                # The type of the variable cannot hold the value (the
+                # conversion wrapped around or truncated), so no data has it
+                return []
+            return converted.tolist()
 
         for name in ["_FillValue", "missing_value"]:
             for value in values(name):
@@ -649,9 +676,15 @@ class Variable:
                     combine(np.isnan(data))
                 else:
                     combine(data == value)
-        valid_range = values("valid_range")
-        valid_min = values("valid_min") or valid_range[:1]
-        valid_max = values("valid_max") or valid_range[1:2]
+        if is_char:
+            valid_min = valid_max = []
+        else:
+            # A valid_range takes precedence over valid_min and valid_max
+            valid_range = values("valid_range")
+            if len(valid_range) == 2:
+                valid_min, valid_max = valid_range[:1], valid_range[1:]
+            else:
+                valid_min, valid_max = values("valid_min"), values("valid_max")
         if valid_min:
             combine(data < valid_min[0])
         if valid_max:
@@ -1054,8 +1087,9 @@ class NetCDF3File:
         if length is None:
             raise NotImplementedError(
                 "Writing record variables is not supported.")
-        if length < 0:
-            raise ValueError("The length of a dimension cannot be negative.")
+        if length <= 0:
+            # A length of zero in the file marks the record dimension
+            raise ValueError("The length of a dimension must be positive.")
         self._dimensions.append((name, int(length)))
 
     def create_variable(self, name, dtype, dimensions=(), attributes=None):

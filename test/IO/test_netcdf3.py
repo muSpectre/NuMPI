@@ -356,6 +356,25 @@ def test_masked_read(comm_self):
     assert mask({}, values) == [False, False, False]
     assert mask({"_FillValue": np.int8(-127)}, values) == [False, True, False]
 
+    # A valid_range takes precedence over valid_min and valid_max
+    values = np.array([2.0, 7.0, 12.0])
+    assert mask({"valid_range": [0.0, 10.0], "valid_min": 5.0, "valid_max": 20.0}, values) == [False, False, True]
+    assert mask({"valid_min": 5.0, "valid_max": 10.0}, values) == [True, False, True]
+
+    # A value that the type of the variable cannot hold masks nothing; it
+    # must not wrap around to a value that the data has
+    values = np.array([-1, 0, 100], dtype="i1")
+    assert mask({"missing_value": np.int16(255)}, values) == [False] * 3
+    assert mask({"valid_max": np.int16(300)}, values) == [False] * 3
+    assert mask({"_FillValue": 0.5}, values) == [False] * 3
+    assert mask({"missing_value": np.int16(100)}, values) == [False, False, True]
+
+    # Character variables have a single character as fill value
+    values = np.frombuffer(b"axbx", dtype="S1")
+    assert mask({}, values) == [False] * 4
+    assert mask({"_FillValue": "x"}, values) == [False, True, False, True]
+    assert mask({"_FillValue": "long", "valid_min": 3}, values) == [False] * 4
+
 
 def test_masked_read_of_a_window_into_out(comm_self, example):
     heights, mask = example
@@ -374,6 +393,7 @@ def test_masked_read_of_a_window_into_out(comm_self, example):
 
 
 @needs_netcdf4
+@pytest.mark.filterwarnings("ignore:.*missing_value")
 def test_masked_read_agrees_with_netcdf4(comm_self, tmp_path):
     fn = str(tmp_path / "masked.nc")
     data = np.array([1.0, 2.0, 999.0, 4.0, -5.0])
@@ -390,8 +410,61 @@ def test_masked_read_agrees_with_netcdf4(comm_self, tmp_path):
     np.testing.assert_array_equal(np.ma.getmaskarray(result), np.ma.getmaskarray(reference))
     assert np.ma.getmaskarray(result).tolist() == [False, True, True, False, True]
 
+    # The precedence of valid_range, and an attribute that the type of the
+    # variable cannot hold
+    fn = str(tmp_path / "masked2.nc")
+    with netCDF4.Dataset(fn, "w", format="NETCDF3_64BIT_OFFSET") as nc:
+        nc.createDimension("x", 3)
+        var = nc.createVariable("a", "f8", ("x",))
+        var.valid_range = np.array([0.0, 10.0])
+        var.valid_min = 5.0
+        var[:] = [2.0, 7.0, 12.0]
+        var = nc.createVariable("b", "i1", ("x",))
+        var.missing_value = np.int16(255)
+        var[:] = [-1, 0, 100]
+    for name in ["a", "b"]:
+        with netCDF4.Dataset(fn) as nc:
+            reference = nc[name][:]
+        with NetCDF3File(fn, comm=comm_self) as nc:
+            result = nc.variables[name].read(masked=True)
+        np.testing.assert_array_equal(np.ma.getmaskarray(result), np.ma.getmaskarray(reference))
+
 
 # ## Streams
+
+
+class ShortWriteStream(io.RawIOBase):
+    """A stream that accepts at most a few bytes per call"""
+
+    def __init__(self, nb_bytes=7):
+        self.data = bytearray()
+        self.nb_bytes = nb_bytes
+
+    def writable(self):
+        return True
+
+    def write(self, data):
+        data = bytes(data)[:self.nb_bytes]
+        self.data += data
+        return len(data)
+
+
+def test_stream_with_short_writes(comm_self):
+    data = np.arange(60.0).reshape(6, 10)
+
+    def write(stream):
+        with NetCDF3File(stream, "w", comm=comm_self) as nc:
+            nc.create_dimension("x", 6)
+            nc.create_dimension("y", 10)
+            nc.create_variable("a", "f8", ("x", "y")).write(data)
+
+    reference = io.BytesIO()
+    write(reference)
+    stream = ShortWriteStream()
+    write(stream)
+    assert bytes(stream.data) == reference.getvalue()
+    with pytest.raises(OSError, match="accept"):
+        write(ShortWriteStream(0))
 
 
 class OneWayStream(io.RawIOBase):
@@ -540,6 +613,18 @@ def test_version_follows_the_contents():
     assert version_of(large, [("b", (0, 1), "f8"), ("a", (0,), "f8")]) == 5
     with pytest.raises(ValueError, match="4 GiB"):
         version_of(large, [("b", (0, 1), "f8"), ("a", (0,), "f8")], version=2)
+    # Nor with record variables behind it
+    records = large + [("t", None)]
+    assert version_of(records, [("b", (0, 1), "f8"), ("r", (2,), "f8")]) == 5
+    with pytest.raises(ValueError, match="4 GiB"):
+        version_of(records, [("b", (0, 1), "f8"), ("r", (2,), "f8")], version=2)
+    # A record of 4 GiB or more
+    assert version_of(records, [("r", (2, 0, 1), "f8")]) == 5
+    with pytest.raises(ValueError, match="4 GiB"):
+        version_of(records, [("r", (2, 0, 1), "f8")], version=2)
+    # A length of zero is how the file marks the record dimension
+    with pytest.raises(ValueError, match="positive"):
+        version_of([("x", 0)], [("a", (0,), "f8")])
     # CDF-1 cannot address data beyond 2 GiB
     with pytest.raises(ValueError, match="2 GiB"):
         version_of(large, [("b", (0, 1), "i4"), ("a", (0,), "f8")], version=1)
@@ -575,7 +660,9 @@ def test_large_variables(comm, filename):
     """Variables beyond 2 GiB and 4 GiB, as sparse files: only a few rows
     are written."""
     nx, ny = 20000, 30000
-    if comm.rank == 0 and shutil.disk_usage(".").free < 2 ** 30:
+    # All processes take the decision of the first: the file is shared
+    free = shutil.disk_usage(".").free if comm.rank == 0 else None
+    if comm.bcast(free, root=0) < 2 ** 30:
         pytest.skip("not enough disk space")
     rng = np.random.default_rng(5)
     rows = rng.random((2, ny))

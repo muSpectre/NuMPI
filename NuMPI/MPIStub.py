@@ -646,6 +646,20 @@ class File(object):
         self._etype = etype
         self._filetype = filetype
 
+    def _write(self, buf):
+        """Write all of `buf` at the current position. A raw stream may
+        accept only part of the data in one call."""
+        buf = memoryview(buf).cast("B")
+        while len(buf) > 0:
+            nb_written = self._file.write(buf)
+            if nb_written is None:
+                # Streams that do not report a count write everything
+                nb_written = len(buf)
+            if nb_written <= 0:
+                raise OSError("The stream does not accept more data.")
+            self._position += nb_written
+            buf = buf[nb_written:]
+
     def Write(self, buf):
         if isinstance(buf, (list, tuple)):
             # mpi4py's buffer specification, [data, type]
@@ -659,16 +673,14 @@ class File(object):
             buf = view
         if self._filetype is None:
             self._seek(self._view_start)
-            self._file.write(buf)
-            self._position += len(buf)
+            self._write(buf)
         else:
             e_size = self._filetype.element_bytesize
             i_byte = 0
             for position, size in self._filetype.iterate_chunks():
                 self._seek(self._view_start + position * e_size)
                 nb_bytes = size * e_size
-                self._file.write(buf[i_byte: i_byte + nb_bytes])
-                self._position += nb_bytes
+                self._write(buf[i_byte: i_byte + nb_bytes])
                 i_byte += nb_bytes
         self._view_start = self._tell()
 
