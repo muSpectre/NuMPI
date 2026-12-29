@@ -142,15 +142,14 @@ def test_filesave_multicomponent(decompfun, comm, multicomponent_globaldata):
 def test_fileview_2d(decompfun, comm, globaldata2d):
     distdata = decompfun(comm, globaldata2d)
 
-    file = NPYFile("test_fileload_2d.npy", comm=comm)
+    with NPYFile("test_fileload_2d.npy", comm=comm) as file:
+        assert file.array_shape == distdata.nb_domain_grid_pts
+        assert file.dtype == globaldata2d.dtype
 
-    assert file.array_shape == distdata.nb_domain_grid_pts
-    assert file.dtype == globaldata2d.dtype
-
-    loaded_data = file.read(
-        nb_subdomain_grid_pts=distdata.nb_subdomain_grid_pts,
-        subdomain_locations=distdata.subdomain_locations,
-    )
+        loaded_data = file.read(
+            nb_subdomain_grid_pts=distdata.nb_subdomain_grid_pts,
+            subdomain_locations=distdata.subdomain_locations,
+        )
 
     assert_all_array_equal(comm, loaded_data, distdata.data)
 
@@ -264,13 +263,13 @@ def test_make_mpi_file_view(comm_self, npyfile, mode):
 
     np.save(npyfile, data)
     with open(npyfile, mode=mode) as f:
-        fileview = mpi_open(f, comm=comm_self)
-        read_data = fileview.read()
-        np.testing.assert_allclose(read_data, data)
+        with mpi_open(f, comm=comm_self) as fileview:
+            read_data = fileview.read()
+            np.testing.assert_allclose(read_data, data)
 
-        # assert data can be read several times
-        read_data = fileview.read()
-        np.testing.assert_allclose(read_data, data)
+            # assert data can be read several times
+            read_data = fileview.read()
+            np.testing.assert_allclose(read_data, data)
 
 
 def test_parallel_save(comm, datagrid):
@@ -483,6 +482,33 @@ def test_load_partial_subdomain_parallel(comm):
         )
         # Rank r owns global index r, whose stored value is r.
         np.testing.assert_array_equal(local, np.array([float(comm.rank)]))
+    finally:
+        comm.barrier()
+        if comm.rank == 0:
+            os.remove(fn)
+
+
+def test_load_invalid_subdomain_on_one_rank_raises_everywhere(comm):
+    """
+    If only one rank requests an out-of-bounds subdomain, every rank must
+    raise. Otherwise the ranks that did not raise wait in the collective read
+    while the failing rank waits in the collective file close.
+    """
+    if comm.size == 1:
+        pytest.skip("requires more than one process")
+    fn = "invalid_on_one_rank.npy"
+    if comm.rank == 0:
+        np.save(fn, np.arange(float(comm.size)))
+    comm.barrier()
+    try:
+        # The last rank reaches one point past the end of the stored array
+        nb_pts = 2 if comm.rank == comm.size - 1 else 1
+        with pytest.raises(ValueError):
+            load_npy(
+                fn,
+                subdomain_locations=(comm.rank,), nb_subdomain_grid_pts=(nb_pts,),
+                comm=comm,
+            )
     finally:
         comm.barrier()
         if comm.rank == 0:
