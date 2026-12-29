@@ -727,15 +727,20 @@ class Variable:
             always a masked array, also if no value is missing.
         """
         self._file._check_open("r")
-        starts, subshape = self._window(
-            subdomain_locations, nb_subdomain_grid_pts)
-        if out is None:
-            out = np.empty(subshape, dtype=self.dtype)
-        elif out.shape != subshape or out.dtype != self.dtype \
-                or not out.flags.c_contiguous:
-            raise ValueError(
-                f"`out` must be a C-contiguous array of shape {subshape} and "
-                f"type '{self.dtype}'.")
+        error = None
+        try:
+            starts, subshape = self._window(
+                subdomain_locations, nb_subdomain_grid_pts)
+            if out is None:
+                out = np.empty(subshape, dtype=self.dtype)
+            elif out.shape != subshape or out.dtype != self.dtype \
+                    or not out.flags.c_contiguous:
+                raise ValueError(
+                    f"`out` must be a C-contiguous array of shape {subshape} "
+                    f"and type '{self.dtype}'.")
+        except (TypeError, ValueError) as exc:
+            error = exc
+        self._file._raise_on_all_processes(error)
         shape = self.shape
         if self.is_record:
             # Records of all record variables interleave in the file
@@ -789,16 +794,23 @@ class Variable:
                 "Writing record variables is not supported.")
         external = _DTYPE_OF_NC_TYPE[self._nc_type]
         shape = self.shape
-        if data is None:
-            # This process takes part in the call but has nothing to write
-            data = np.empty(0, dtype=external)
-            starts = subshape = (0,) * len(shape)
-        else:
-            data = np.ascontiguousarray(data, dtype=external)
-            if len(shape) == 0:
-                # `ascontiguousarray` returns at least one dimension
-                data = data.reshape(())
-            starts, subshape = self._window(subdomain_locations, data.shape)
+        error = None
+        try:
+            if data is None:
+                # This process takes part in the call but has nothing to
+                # write
+                data = np.empty(0, dtype=external)
+                starts = subshape = (0,) * len(shape)
+            else:
+                data = np.ascontiguousarray(data, dtype=external)
+                if len(shape) == 0:
+                    # `ascontiguousarray` returns at least one dimension
+                    data = data.reshape(())
+                starts, subshape = self._window(
+                    subdomain_locations, data.shape)
+        except (TypeError, ValueError) as exc:
+            error = exc
+        self._file._raise_on_all_processes(error)
         self._transfer(data, self.begin, shape, starts, write=True)
 
         # The window that holds the last element is followed by the padding
@@ -961,6 +973,18 @@ class NetCDF3File:
     def _seekable(self):
         return getattr(self._mpi_file, "_seekable", True)
 
+    def _raise_on_all_processes(self, error):
+        """Raise `error`, the exception of this process or `None`, if any
+        process has one. Reads and writes are collective, and so is closing
+        the file: a process that left the call alone would wait in the
+        close for the others, which wait for it in the transfer."""
+        if self._max_over_processes(int(error is not None)):
+            if error is None:
+                error = ValueError(
+                    "The arguments of the call are invalid on another "
+                    "process.")
+            raise error
+
     def _max_over_processes(self, value):
         if self._comm.Get_size() == 1:
             return value
@@ -1028,6 +1052,9 @@ class NetCDF3File:
             self.variables[v.name] = variable
         self._layout_records()
 
+        if header.nb_records is not None:
+            # (Also without record variables)
+            self.nb_records = header.nb_records
         if self._record_size > 0:
             first = min(v.begin for v in self.variables.values()
                         if v.is_record)

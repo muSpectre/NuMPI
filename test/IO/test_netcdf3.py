@@ -247,6 +247,38 @@ def test_window_must_fit(comm, filename, example):
         var.read()
 
 
+def test_invalid_window_on_one_process_raises_on_all(comm, filename, example):
+    """A process that left a collective call alone would hang the others"""
+    heights, mask = example
+    last = comm.rank == comm.size - 1
+    with NetCDF3File(filename, "w", comm=comm) as nc:
+        nc.create_dimension("x", 13)
+        nc.create_dimension("y", 7)
+        var = nc.create_variable("heights", "f8", ("x", "y"))
+        with pytest.raises(ValueError, match="extends beyond|another process"):
+            var.write(heights if last else None, (1, 0) if last else None)
+        with pytest.raises(ValueError, match="could not convert|another process"):
+            var.write([["a"] * 7] if last else None)
+        var.write(heights if last else None)
+    comm.Barrier()
+    with NetCDF3File(filename, comm=comm) as nc:
+        var = nc.variables["heights"]
+        with pytest.raises(ValueError, match="extends beyond|another process"):
+            var.read((12, 0), (2, 7) if last else (0, 0))
+        with pytest.raises(ValueError, match="`out`|another process"):
+            var.read(out=np.empty((13, 7), dtype="f4") if last else None)
+        np.testing.assert_array_equal(var.read(), heights)
+
+
+def test_record_count_without_record_variables(comm_self):
+    header = build_header(
+        [("t", None), ("x", 3)], {},
+        [VariableHeader("a", (1,), {}, nc_type_of("f8"), None)], nb_records=5)[0]
+    with NetCDF3File(io.BytesIO(header + bytes(24)), comm=comm_self) as nc:
+        assert nc.dimensions == {"t": 5, "x": 3}
+        assert nc.record_dimension == "t"
+
+
 def test_existing_file_is_replaced(comm, filename, example):
     heights, mask = example
     write_example(filename, comm, 2, heights, mask)
@@ -447,6 +479,42 @@ class ShortWriteStream(io.RawIOBase):
         data = bytes(data)[:self.nb_bytes]
         self.data += data
         return len(data)
+
+
+class FullStream(io.RawIOBase):
+    """A non-blocking raw stream that accepts nothing"""
+
+    def writable(self):
+        return True
+
+    def write(self, data):
+        return None
+
+
+class SilentStream:
+    """A file-like object whose `write` does not report a count"""
+
+    def __init__(self):
+        self.data = bytearray()
+
+    def write(self, data):
+        self.data += bytes(data)
+
+
+def test_streams_that_report_no_count(comm_self):
+    def write(stream):
+        with NetCDF3File(stream, "w", comm=comm_self) as nc:
+            nc.create_dimension("x", 6)
+            nc.create_variable("a", "f8", ("x",)).write(np.arange(6.0))
+
+    reference = io.BytesIO()
+    write(reference)
+    stream = SilentStream()
+    write(stream)
+    assert bytes(stream.data) == reference.getvalue()
+    # ... but a raw stream reports this way that it took nothing
+    with pytest.raises(OSError, match="accept"):
+        write(FullStream())
 
 
 def test_stream_with_short_writes(comm_self):

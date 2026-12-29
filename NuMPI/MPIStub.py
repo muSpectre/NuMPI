@@ -34,7 +34,7 @@ implement it and submit it back to us.
 
 from collections.abc import Sequence
 from enum import Enum
-from io import TextIOBase, UnsupportedOperation
+from io import RawIOBase, TextIOBase, UnsupportedOperation
 
 import numpy as np
 
@@ -540,7 +540,8 @@ class File(object):
         try:
             self._seekable = self._file.seekable()
         except AttributeError:
-            self._seekable = True
+            # A file-like object that does not say
+            self._seekable = hasattr(self._file, "seek")
         self._position = 0
         self.Set_view()
 
@@ -573,12 +574,11 @@ class File(object):
     def Set_size(self, size):
         """Truncate or extend the file to `size` bytes."""
         position = self._file.tell()
+        self._file.truncate(size)
         if self._file.seek(0, 2) < size:
-            # Not every stream extends on `truncate`
+            # Not every stream extends on `truncate` (`BytesIO` does not)
             self._file.seek(size - 1)
             self._file.write(b"\x00")
-        else:
-            self._file.truncate(size)
         self._file.seek(position)
 
     def Get_position(self):
@@ -652,9 +652,14 @@ class File(object):
         buf = memoryview(buf).cast("B")
         while len(buf) > 0:
             nb_written = self._file.write(buf)
-            if nb_written is None:
-                # Streams that do not report a count write everything
+            if nb_written is None and not isinstance(
+                    self._file, RawIOBase):
+                # File-like objects that do not report a count write
+                # everything. (A raw stream reports `None` if it is
+                # non-blocking and accepted nothing.)
                 nb_written = len(buf)
+            if nb_written is None:
+                nb_written = 0
             if nb_written <= 0:
                 raise OSError("The stream does not accept more data.")
             self._position += nb_written
