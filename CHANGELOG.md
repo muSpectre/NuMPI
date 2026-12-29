@@ -3,6 +3,23 @@ Change log for NuMPI
 
 <!-- towncrier release notes start -->
 
+v0.20.0 (29Dec26)
+-----------------
+
+- ENH: `NuMPI.Tools.Logger`, moved here from ContactMechanics: `Logger` writes
+  the progress of an iterative calculation as a table to the screen or a file
+- ENH: The MPI stub writes to streams that cannot seek, has `File.Get_size` and
+  `File.Set_size`, and no longer swallows errors of `File.Read`
+- ENH: `NetCDF3File` reads and writes NetCDF classic files (CDF-1, 2 and 5)
+  through MPI I/O or Python streams, window by window and beyond 4 GiB
+- BUG: `load_npy` and `save_npy` close the MPI file on error, and an invalid
+  subdomain on one rank raises on every rank; `NPYFile` is a context manager
+- PERF: The MPI stub describes a dense subarray by contiguous runs instead of
+  one chunk per element (200 bytes and 3 µs each) and reads files straight into
+  the buffer
+- PERF: `Reduction.mean` of all elements counts them instead of summing an array
+  of ones the size of the data
+
 v0.19.1 (09Dec26)
 -----------------
 
