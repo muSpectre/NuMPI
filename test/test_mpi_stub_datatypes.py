@@ -197,11 +197,12 @@ def test_write_equals_numpy_load(tmp_path, fortran_order):
     if fortran_order:
         data = np.asfortranarray(data)
     fn = tmp_path / "data.npy"
-    save_npy(str(fn), data)
+    # Every process writes a file of its own (under `mpirun`, too)
+    save_npy(str(fn), data, comm=NuMPI.MPI.COMM_SELF)
     np.testing.assert_array_equal(np.load(fn), data)
 
     # An array that is not contiguous in memory
-    save_npy(str(fn), np.ascontiguousarray(data[::2, ::3]))
+    save_npy(str(fn), np.ascontiguousarray(data[::2, ::3]), comm=NuMPI.MPI.COMM_SELF)
     np.testing.assert_array_equal(np.load(fn), data[::2, ::3])
 
 
