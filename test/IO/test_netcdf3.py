@@ -270,7 +270,8 @@ def test_data_that_is_not_written_leaves_a_file_of_full_length(
         nc.create_variable("a", "f8", ("x", "y"))
         nc.attributes["note"] = "empty"
     comm.Barrier()
-    with NetCDF3File(filename, comm=comm) as nc:
+    import pathlib
+    with NetCDF3File(pathlib.Path(filename), comm=comm) as nc:
         assert nc.attributes == {"note": "empty"}
         assert nc.variables["a"].read().shape == (5, 3)
 

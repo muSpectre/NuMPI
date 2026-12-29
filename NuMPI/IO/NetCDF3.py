@@ -47,6 +47,7 @@ field of the header, which cannot hold the size of a variable of 4 GiB or
 more.
 """
 
+import os
 import struct
 import sys
 from collections import namedtuple
@@ -811,6 +812,7 @@ class NetCDF3File:
             self._mpi = MPIStub
             self._comm = MPIStub.COMM_SELF
         else:
+            fn = os.fspath(fn)
             self._mpi = MPI
             self._comm = comm
         mpi = self._mpi
