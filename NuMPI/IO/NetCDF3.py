@@ -734,11 +734,11 @@ class Variable:
             if out is None:
                 out = np.empty(subshape, dtype=self.dtype)
             elif out.shape != subshape or out.dtype != self.dtype \
-                    or not out.flags.c_contiguous:
+                    or not out.flags.c_contiguous or not out.flags.writeable:
                 raise ValueError(
-                    f"`out` must be a C-contiguous array of shape {subshape} "
-                    f"and type '{self.dtype}'.")
-        except (TypeError, ValueError) as exc:
+                    f"`out` must be a writeable, C-contiguous array of shape "
+                    f"{subshape} and type '{self.dtype}'.")
+        except (TypeError, ValueError, OverflowError) as exc:
             error = exc
         self._file._raise_on_all_processes(error)
         shape = self.shape
@@ -808,7 +808,7 @@ class Variable:
                     data = data.reshape(())
                 starts, subshape = self._window(
                     subdomain_locations, data.shape)
-        except (TypeError, ValueError) as exc:
+        except (TypeError, ValueError, OverflowError) as exc:
             error = exc
         self._file._raise_on_all_processes(error)
         self._transfer(data, self.begin, shape, starts, write=True)
@@ -922,8 +922,10 @@ class NetCDF3File:
         else:
             self._mpi_file = mpi.File.Open(
                 self._comm, fn, mpi.MODE_CREATE | mpi.MODE_WRONLY)
-            if not self._is_stream:
-                # MPI does not truncate a file that exists
+            if not self._is_stream or self._mpi_file._seekable:
+                # MPI does not truncate a file that exists, and a stream
+                # may hold data: what is not written must not show the old
+                # contents
                 self._mpi_file.Set_size(0)
 
     # ### Context manager

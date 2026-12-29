@@ -267,6 +267,12 @@ def test_invalid_window_on_one_process_raises_on_all(comm, filename, example):
             var.read((12, 0), (2, 7) if last else (0, 0))
         with pytest.raises(ValueError, match="`out`|another process"):
             var.read(out=np.empty((13, 7), dtype="f4") if last else None)
+        read_only = np.empty((13, 7))
+        read_only.setflags(write=False)
+        with pytest.raises(ValueError, match="`out`|another process"):
+            var.read(out=read_only if last else None)
+        with pytest.raises((OverflowError, ValueError)):
+            var.read((np.inf, 0) if last else None)
         np.testing.assert_array_equal(var.read(), heights)
 
 
@@ -499,6 +505,19 @@ class SilentStream:
 
     def write(self, data):
         self.data += bytes(data)
+
+
+def test_stream_with_contents_is_replaced(comm_self):
+    stream = io.BytesIO(b"\xff" * 1000)
+    with NetCDF3File(stream, "w", comm=comm_self) as nc:
+        nc.create_dimension("x", 6)
+        a = nc.create_variable("a", "i1", ("x",))
+        nc.create_variable("b", "f8", ("x",))
+        a.write(np.arange(3, dtype="i1"), (0,))
+    # Nothing of the old contents shows where no data was written
+    assert b"\xff" not in stream.getvalue()
+    with NetCDF3File(stream, comm=comm_self) as nc:
+        np.testing.assert_array_equal(nc.variables["b"].read(), np.zeros(6))
 
 
 def test_streams_that_report_no_count(comm_self):
