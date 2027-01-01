@@ -38,7 +38,18 @@ except ImportError:
 
     _has_mpi4py = False
 
-from . import Optimization, Tools  # noqa: F401
+from . import Tools  # noqa: F401
+
+
+def __getattr__(name):
+    # NuMPI.Optimization imports scipy.optimize; load it on first use, so
+    # that importing NuMPI for MPI and Tools does not
+    if name == "Optimization":
+        import importlib
+
+        return importlib.import_module(".Optimization", __name__)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 try:
     from ._version import __version__

@@ -409,6 +409,10 @@ class Reduction:
         if not _is_numpy_input(arr):
             return self.sum(arr, *args, **kwargs) / self.sum(
                 np.asarray(float(math.prod(arr.shape))))
+        if not args and not kwargs:
+            # The number of (unmasked) elements is known without an array of
+            # ones, which takes as much memory as the data
+            return self.sum(arr) / self.sum(np.asarray(float(np.ma.count(arr))))
         return self.sum(arr, *args, **kwargs) / self.sum(np.ones_like(arr), *args, **kwargs)
 
     def dot(self, a, b, *args, **kwargs):

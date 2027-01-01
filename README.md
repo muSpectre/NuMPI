@@ -72,6 +72,39 @@ python -m pytest                                  # serially, with the MPI stub
 mpirun --oversubscribe -n 4 python -m pytest      # in parallel, needs mpi4py
 ```
 
+## Releasing
+
+The version number comes from the git tag
+([hatch-vcs](https://github.com/ofek/hatch-vcs)); it is written nowhere in
+the source. The change log is assembled from the fragments in
+[`changelog.d/`](changelog.d/README.md) with
+[towncrier](https://towncrier.readthedocs.io) and never edited by hand. To
+release version `X.Y.Z`:
+
+1. On a branch off the current `main`, collect the fragments into
+   `CHANGELOG.md` (this also deletes them), using today's date:
+
+       pip install towncrier
+       towncrier build --version X.Y.Z --date 07Dec26
+
+   `--draft` shows the result without writing anything.
+2. Commit, open a pull request with the label `no-changelog` and merge it
+   once CI is green.
+3. Tag the merge commit on `main` with the bare version number (no `v`) and
+   push the tag:
+
+       git tag X.Y.Z
+       git push origin X.Y.Z
+
+4. The tag triggers the `CI` workflow of `publish.yml`, which uploads the
+   package to [PyPI](https://pypi.org/project/NuMPI/) and then creates the
+   [release page](https://github.com/muSpectre/NuMPI/releases) on GitHub
+   from the section of the version in `CHANGELOG.md`. It stops before
+   publishing anything if that section is missing. Check that the workflow
+   succeeded, that the new version is on PyPI and that the release page is
+   there. If the upload fails (e.g. PyPI is not accepting uploads), rerun
+   the failed job; nothing needs to change in the repository.
+
 ## Documentation
 
 Full documentation (installation, communicators and reductions, parallel I/O,

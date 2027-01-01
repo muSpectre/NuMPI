@@ -57,6 +57,7 @@ nav:
   - Parallel I/O: io.md
   - FFT engines: fft.md
   - Optimizers: optimization.md
+  - Logging: logging.md
   - Testing utilities: testing.md
   - Changelog: changelog.md
 

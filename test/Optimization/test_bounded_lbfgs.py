@@ -11,6 +11,19 @@ from NuMPI.Optimization import l_bfgs_bounded
 from NuMPI.Testing.Assertions import assert_all_allclose, parallel_assert
 from NuMPI.Tools import Reduction
 
+# l_bfgs_bounded is a deprecated wrapper around l_bfgs_subspace. These tests keep
+# running against it so that its interface stays what callers rely on.
+pytestmark = pytest.mark.filterwarnings(
+    "ignore:l_bfgs_bounded is deprecated:DeprecationWarning")
+
+
+def test_deprecation_warning():
+    y = np.linspace(-1.0, 2.0, 8)
+    with pytest.warns(DeprecationWarning, match="l_bfgs_subspace"):
+        res = l_bfgs_bounded(lambda x: (0.5 * float(np.sum((x - y) ** 2)), x - y), np.zeros(8), jac=True,
+                             bounds_lo=0.0, bounds_hi=1.0)
+    assert res.success
+
 # ----------------------------------------------------------------------------
 # Analytic ground truth: on the quadratic 0.5 ||x - y||^2 with lo <= x <= hi,
 # the minimiser is the Euclidean projection clip(y, lo, hi).
@@ -361,7 +374,7 @@ def test_linesearch_failure_returns_unsuccessful():
         gtol=1e-10, max_halvings=0,
     )
     assert not res.success
-    assert res.message == "CONVERGENCE: line-search did not converge"
+    assert res.message == "LINE SEARCH FAILED"
 
 
 def test_maxcor_history_eviction():
@@ -514,3 +527,92 @@ def test_nd_x0_callback_receives_original_shape():
     )
     assert res.success, res.message
     assert seen and all(s == shape for s in seen)
+
+
+# ----------------------------------------------------------------------------
+# The search direction must stay in the free subspace.
+#
+# The two-loop recursion adds multiples of the stored steps, which are nonzero
+# on entries that were free when the step was taken and sit on a bound now. A
+# direction that moves such an entry back into the box raises the objective,
+# while <r_free, d> (zero on those entries) predicts a decrease: the line
+# search then halves the step many times in every iteration. The solver still
+# converged, so only the number of evaluations shows the defect: several
+# hundred to more than a thousand where about one per iteration is enough.
+# ----------------------------------------------------------------------------
+
+
+def _coupled_box_problem(kind, seed, n=200):
+    """A quadratic 0.5 x^T A x - b^T x with couplings between the unknowns,
+    whose minimiser on [0, 1]^n has many entries on a bound."""
+    rng = np.random.default_rng(seed)
+    if kind == "dense":
+        Q = rng.standard_normal((n, n))
+        A = Q @ Q.T / n + 0.1 * np.eye(n)
+        b = 3.0 * rng.standard_normal(n)
+    else:  # a 1D Laplacian with a small mass term: few active bounds
+        A = 2.01 * np.eye(n) - np.eye(n, k=1) - np.eye(n, k=-1)
+        b = 0.05 * rng.standard_normal(n)
+    return A, b
+
+
+@pytest.mark.parametrize("kind", ["dense", "laplace"])
+@pytest.mark.parametrize("seed", [0, 1, 2])
+def test_direction_stays_in_free_subspace(kind, seed):
+    """One evaluation per iteration, or nearly so, on a coupled problem with
+    active bounds, and the minimiser of SciPy's L-BFGS-B."""
+    scipy_optimize = pytest.importorskip("scipy.optimize")
+    A, b = _coupled_box_problem(kind, seed)
+    n = len(b)
+    nb_evaluations = [0]
+
+    def fun_grad(x):
+        nb_evaluations[0] += 1
+        return 0.5 * float(x @ A @ x) - float(b @ x), A @ x - b
+
+    res = l_bfgs_bounded(fun_grad, np.full(n, 0.5), jac=True, bounds_lo=0.0,
+                         bounds_hi=1.0, gtol=1e-6, maxiter=1000)
+    assert res.success, res.message
+    nb_numpi = nb_evaluations[0]
+
+    reference = scipy_optimize.minimize(
+        fun_grad, np.full(n, 0.5), jac=True, method="L-BFGS-B",
+        bounds=[(0.0, 1.0)] * n,
+        options=dict(gtol=1e-6, ftol=0.0, maxiter=5000))
+    nb_scipy = nb_evaluations[0] - nb_numpi
+
+    # The same minimum: in the objective to round-off, in x as far as the
+    # gradient tolerance and the conditioning (Laplacian: 1e3) allow
+    assert abs(res.fun - reference.fun) <= 1e-9 * (1.0 + abs(reference.fun))
+    np.testing.assert_allclose(res.x, reference.x, atol=1e-4)
+    # Entries really are on the bounds, otherwise the test tests nothing
+    assert np.sum((res.x == 0.0) | (res.x == 1.0)) >= 20
+    # Without the mask: 3 to 10 evaluations per iteration, and 4 to 100
+    # times SciPy's count
+    assert nb_numpi <= 1.5 * res.nit + 5, (nb_numpi, res.nit)
+    assert nb_numpi <= 2 * nb_scipy, (nb_numpi, nb_scipy)
+
+
+def test_direction_is_zero_on_bound_active_entries():
+    """The mask itself: every step leaves the entries that sit on a bound,
+    with the gradient pushing into it, where they are."""
+    A, b = _coupled_box_problem("dense", 0)
+    n = len(b)
+    iterates = []
+
+    def fun_grad(x):
+        return 0.5 * float(x @ A @ x) - float(b @ x), A @ x - b
+
+    l_bfgs_bounded(fun_grad, np.full(n, 0.5), jac=True, bounds_lo=0.0,
+                   bounds_hi=1.0, gtol=1e-6, maxiter=1000,
+                   callback=lambda x: iterates.append(x.copy()))
+    assert len(iterates) > 5
+    nb_steps_with_held = 0
+    for x, x_next in zip(iterates[:-1], iterates[1:]):
+        gradient = A @ x - b
+        held = ((x == 0.0) & (gradient >= 0.0)) | ((x == 1.0) & (gradient <= 0.0))
+        nb_steps_with_held += int(held.any())
+        np.testing.assert_array_equal(x_next[held], x[held])
+    # The first iterates may not have reached a bound yet (that depends on
+    # the length of the first step), all later ones have
+    assert nb_steps_with_held >= len(iterates) - 3

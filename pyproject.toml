@@ -46,6 +46,11 @@ test = [
     # Arrays on a non-CPU device that refuse conversion to NumPy, so the
     # array-namespace code is checked on the CPU too
     "array-api-strict>=2.6",
+    # Logger.read_convergence_log returns a data frame
+    "pandas",
+    # Reference implementation that the NetCDF reader and writer are checked
+    # against
+    "netCDF4",
 ]
 
 [project.urls]
@@ -85,3 +90,64 @@ exclude = [
     "/examples",
     "/maintenance",
 ]
+
+[tool.changelog-fragments]
+# The style .github/check_changelog_fragments.py checks fragments against;
+# see changelog.d/README.md. `wrap` must match the template.
+wrap = 80
+max-chars = 200
+
+[tool.towncrier]
+# Fragments in changelog.d/, see changelog.d/README.md
+directory = "changelog.d"
+filename = "CHANGELOG.md"
+start_string = "<!-- towncrier release notes start -->\n"
+template = "changelog.d/template.md.j2"
+title_format = false
+issue_format = ""
+ignore = ["README.md", "template.md.j2"]
+
+[[tool.towncrier.type]]
+directory = "enh"
+name = "ENH"
+showcontent = true
+
+[[tool.towncrier.type]]
+directory = "bug"
+name = "BUG"
+showcontent = true
+
+[[tool.towncrier.type]]
+directory = "api"
+name = "API"
+showcontent = true
+
+[[tool.towncrier.type]]
+directory = "perf"
+name = "PERF"
+showcontent = true
+
+[[tool.towncrier.type]]
+directory = "maint"
+name = "MAINT"
+showcontent = true
+
+[[tool.towncrier.type]]
+directory = "tst"
+name = "TST"
+showcontent = true
+
+[[tool.towncrier.type]]
+directory = "doc"
+name = "DOC"
+showcontent = true
+
+[[tool.towncrier.type]]
+directory = "build"
+name = "BUILD"
+showcontent = true
+
+[[tool.towncrier.type]]
+directory = "ci"
+name = "CI"
+showcontent = true

@@ -22,14 +22,13 @@
 # SOFTWARE.
 #
 """
-Shared helpers for the projected / bound-constrained L-BFGS solvers.
-
-Kept generic: the functions operate on plain arrays and only touch MPI
-through the caller-supplied ``pnp`` reduction wrapper.
+Shared helpers of the constrained solvers: the two-loop recursion, the gradient
+on the free entries and the mask of the free entries.
 """
 
 import numpy as np
 from array_api_compat import array_namespace
+from array_api_compat import device as array_device
 
 
 def _twoloop_direction(g, s_hist, y_hist, rho_hist, pnp):
@@ -79,20 +78,16 @@ def _kkt_residual(grad, x, lo, hi, zero_mask=None, tol_box=1e-12):
     return r
 
 
-def _armijo(fun_grad, x, d, phi, gd, project, *, c1, max_halvings, alpha_init):
-    """
-    Projected backtracking line search. Returns
-    ``(x_new, phi_new, grad_new, alpha)`` on success, ``None`` on failure.
-    A trial for which ``project`` returns ``None`` is rejected.
-    """
-    alpha = alpha_init
-    for _ in range(max_halvings):
-        x_try = project(x + alpha * d)
-        if x_try is None:
-            alpha *= 0.5
-            continue
-        phi_try, grad_try = fun_grad(x_try)
-        if phi_try <= phi + c1 * alpha * gd:
-            return x_try, phi_try, grad_try, alpha
-        alpha *= 0.5
-    return None
+def _free_mask(grad, x, lo, hi, zero_mask=None, tol_box=1e-12):
+    """Boolean mask of the *free* variables: not pinned, and not sitting on an
+    active box face with the gradient pointing further into it (the complement
+    of the components :func:`_kkt_residual` zeroes)."""
+    xp = array_namespace(x)
+    free = xp.ones(x.shape, dtype=xp.bool, device=array_device(x))
+    if zero_mask is not None:
+        free &= ~zero_mask
+    if lo is not None:
+        free &= ~((x <= lo + tol_box) & (grad >= 0.0))
+    if hi is not None:
+        free &= ~((x >= hi - tol_box) & (grad <= 0.0))
+    return free

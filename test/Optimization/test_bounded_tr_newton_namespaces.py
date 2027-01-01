@@ -15,8 +15,6 @@ and ``hessp`` get such arrays, and the result is one; only reduced scalars
 reach the host.
 """
 
-import os
-
 import numpy as np
 import pytest
 
@@ -24,68 +22,7 @@ from NuMPI.Optimization import tr_newton_bounded
 from NuMPI.Testing.Assertions import assert_all_allclose, parallel_assert
 from NuMPI.Tools import Reduction
 
-
-class Backend:
-    """An array namespace with a device, and the conversions tests need."""
-
-    def __init__(self, name):
-        self.name = name
-        if name == "numpy":
-            self.xp = np
-        elif name == "array_api_strict":
-            import array_api_strict
-
-            self.xp = array_api_strict
-            self.device = array_api_strict.Device("device1")
-            self.array_type = type(array_api_strict.asarray(0.0))
-        elif name == "cupy":
-            import cupy
-
-            cupy.zeros(1)  # raises without a usable GPU
-            self.xp = cupy
-        else:
-            raise ValueError(name)
-
-    def asarray(self, a, dtype=None):
-        """A NumPy array (or number) as an array of this backend."""
-        a = np.asarray(a, dtype=dtype)
-        if self.name == "array_api_strict":
-            return self.xp.asarray(a, device=self.device)
-        return self.xp.asarray(a)
-
-    def to_numpy(self, a):
-        if self.name == "array_api_strict":
-            # Through DLPack: array_api_strict's to_device uses the copy
-            # keyword of np.asarray, which NumPy 1.x does not have
-            return np.from_dlpack(a)
-        if self.name == "cupy":
-            return a.get()
-        return np.asarray(a)
-
-    def check(self, a):
-        """Assert that `a` is an array of this backend, on its device."""
-        if self.name == "numpy":
-            assert isinstance(a, np.ndarray)
-        elif self.name == "array_api_strict":
-            assert isinstance(a, self.array_type)
-            assert a.device == self.device
-        else:
-            assert isinstance(a, self.xp.ndarray)
-
-
-def _backend(name):
-    try:
-        return Backend(name)
-    except Exception as err:  # not installed, or no GPU
-        # The GPU CI job sets this, so that it cannot pass by skipping
-        if name == "cupy" and os.environ.get("NUMPI_REQUIRE_CUPY"):
-            raise
-        pytest.skip(f"{name} unavailable: {err}")
-
-
-@pytest.fixture(params=["numpy", "array_api_strict", "cupy"])
-def be(request):
-    return _backend(request.param)
+from .ArrayBackends import backend as _backend
 
 
 def _quad(be, y, w=1.0):

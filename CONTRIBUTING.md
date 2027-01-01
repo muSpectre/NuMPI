@@ -24,10 +24,16 @@ Prepend you commits with a shortcut indicating the type of changes they contain:
 * WIP: Work in progress
 * API: changes to the user exposed API
 
-The changelog will be based on the content of the commits with tag BUG, API and ENH.
 
 Examples: 
 - If your are working on a new feature, use ENH on the commit making the feature ready. Before use the WIP tag.
 - use TST when your changes only deal with the testing environment. If you fix a bug and implement the test for it, use BUG.
 - minor changes that doesn't change the codes behaviour (for example rewrite file in a cleaner or slightly efficienter way) belong to the tag MAINT
 - if you change documentation files without changing the code, use DOC; if you also change code in the same commit, use another shortcut
+
+Change log
+----------
+Do not edit `CHANGELOG.md`. A pull request with a user-visible change adds a
+fragment to `changelog.d/` instead (see `changelog.d/README.md`); towncrier
+writes the fragments into the change log at a release. A pull request without
+one carries the label `no-changelog`.

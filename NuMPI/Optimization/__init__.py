@@ -28,21 +28,21 @@ MPI-parallel optimization routines.
 Public entry points
 -------------------
 - ``l_bfgs``            : unconstrained L-BFGS with a Wolfe line search.
-- ``l_bfgs_bounded``    : bound-constrained L-BFGS (two-loop recursion,
-                          projected Armijo backtracking). Same iteration
-                          structure as ``l_bfgs_projected`` but without the
-                          linear equality.
-- ``l_bfgs_projected``  : projected L-BFGS on a single linear equality plus
-                          optional box bounds (uses Armijo backtracking with
-                          projection arc). Handles the same feasible set as
-                          ``constrained_conjugate_gradients``.
+- ``l_bfgs_subspace``   : bound-constrained L-BFGS, optionally with one
+                          linear equality and a preconditioner. The search
+                          direction lives in the free subspace, the curvature
+                          pairs come from the raw gradient, and the line
+                          search tests the step actually taken.
 - ``l_bfgs_qc_projected`` : projected L-BFGS on quadratic equality
                           constraints and optional box bounds (Armijo
                           backtracking along a restoration arc).
+- ``l_bfgs_bounded``    : deprecated; calls ``l_bfgs_subspace``.
+- ``l_bfgs_projected``  : deprecated; calls ``l_bfgs_subspace`` with a
+                          ``linear_constraint``.
 - ``tr_newton_bounded`` : bound-constrained trust-region Newton-CG
                           (Steihaug-Toint truncated CG on the free subspace,
                           matrix-free ``hessp``). Same feasible set and
-                          convergence measure as ``l_bfgs_bounded``. Optional
+                          convergence measure as ``l_bfgs_subspace``. Optional
                           ``fun_error``/``request_accuracy`` hooks enforce the
                           inexact-trust-region condition
                           ``|f_err| <= eta_f * pred`` for objectives evaluated
@@ -105,3 +105,4 @@ from .ProjectedLBFGS import l_bfgs_projected  # noqa F401
 from .QCProjectedLBFGS import l_bfgs_qc_projected  # noqa F401
 from .QuadraticConstraint import BilinearConstraint  # noqa F401
 from .QuadraticConstraint import QuadraticConstraint  # noqa F401
+from .SubspaceLBFGS import l_bfgs_subspace  # noqa F401

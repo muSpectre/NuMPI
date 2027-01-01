@@ -1,0 +1,16 @@
+{#- Renders one release in this change log's style; see changelog.d/README.md.
+    Each bullet is joined into one line and wrapped at 80 columns, continuation
+    lines indented by two. -#}
+{%- set title = "v" ~ versiondata.version ~ " (" ~ versiondata.date ~ ")" -%}
+{{ title }}
+{{ "-" * title|length }}
+
+{% for section in sections -%}
+{% for category in definitions if category in sections[section] -%}
+{% for text in sections[section][category] -%}
+{% set bullet = definitions[category]["name"] ~ ": " ~ (text.splitlines() | map("trim") | select | join(" ")) -%}
+- {{ bullet | wordwrap(78, break_long_words=False, wrapstring="\n  ") }}
+{% endfor -%}
+{% endfor -%}
+{% endfor -%}
+{{ "\n" }}
