@@ -22,12 +22,36 @@
 # SOFTWARE.
 #
 """
-Shared helpers of the bound-constrained solvers: the gradient on the free
-entries and the mask of the free entries.
+Shared helpers of the constrained solvers: the two-loop recursion, the gradient
+on the free entries and the mask of the free entries.
 """
 
+import numpy as np
 from array_api_compat import array_namespace
 from array_api_compat import device as array_device
+
+
+def _twoloop_direction(g, s_hist, y_hist, rho_hist, pnp):
+    """
+    Two-loop L-BFGS recursion: returns ``-H * g`` where ``H`` is the L-BFGS
+    Hessian approximation with Nocedal-Wright's ``gamma = <s, y>/<y, y>``
+    initial scaling on the newest pair (identity if the history is empty).
+
+    Histories are most-recent-first lists.
+    """
+    q = g.copy()
+    n = len(s_hist)
+    a = np.empty(n)
+    for k in range(n):  # newest -> oldest
+        a[k] = rho_hist[k] * pnp.sum(s_hist[k] * q)
+        q -= a[k] * y_hist[k]
+    if n > 0:
+        gamma = pnp.sum(s_hist[0] * y_hist[0]) / pnp.sum(y_hist[0] * y_hist[0])
+        q *= gamma
+    for k in range(n - 1, -1, -1):  # oldest -> newest
+        beta = rho_hist[k] * pnp.sum(y_hist[k] * q)
+        q += (a[k] - beta) * s_hist[k]
+    return -q
 
 
 def _kkt_residual(grad, x, lo, hi, zero_mask=None, tol_box=1e-12):
